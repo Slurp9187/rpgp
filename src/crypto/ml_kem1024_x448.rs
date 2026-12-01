@@ -2,10 +2,7 @@ use std::cmp::PartialEq;
 
 use cx448::x448::{PublicKey, Secret};
 use log::debug;
-use ml_kem::{
-    kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey},
-    KemCore, MlKem1024, MlKem1024Params,
-};
+use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, MlKem1024, Seed, B32};
 use rand::{CryptoRng, Rng};
 use sha3::{Digest, Sha3_256};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -28,7 +25,7 @@ pub struct SecretKey {
     #[debug("..")]
     x448: Secret,
     #[debug("..")]
-    ml_kem: Box<DecapsulationKey<MlKem1024Params>>,
+    ml_kem: Box<DecapsulationKey<MlKem1024>>,
     /// Seed `d` and `z`
     #[debug("..")]
     ml_kem_seed: (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>),
@@ -78,7 +75,7 @@ impl SecretKey {
         rng.fill_bytes(&mut *d);
         rng.fill_bytes(&mut *z);
 
-        let (de, _) = MlKem1024::generate_deterministic(&((*d).into()), &((*z).into()));
+        let de = DecapsulationKey::<MlKem1024>::from_seed(ml_kem_seed(&d, &z));
 
         Self {
             x448,
@@ -95,7 +92,7 @@ impl SecretKey {
         let d: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[..32].try_into().expect("fixed size"));
         let z: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[32..].try_into().expect("fixed size"));
 
-        let (ml_kem, _) = MlKem1024::generate_deterministic(&((*d).into()), &((*z).into()));
+        let ml_kem = DecapsulationKey::<MlKem1024>::from_seed(ml_kem_seed(&d, &z));
 
         let x = Secret::from(x448);
 
@@ -124,7 +121,7 @@ pub struct EncryptionFields<'a> {
 
     /// Recipient public key
     pub ecdh_pub_key: &'a PublicKey,
-    pub ml_kem_pub_key: &'a EncapsulationKey<MlKem1024Params>,
+    pub ml_kem_pub_key: &'a EncapsulationKey<MlKem1024>,
 
     /// Encrypted and wrapped session key
     pub encrypted_session_key: &'a [u8],
@@ -177,12 +174,19 @@ fn x448_kem_decaps(
 
 fn ml_kem_1024_decaps(
     ml_kem_ciphertext: &[u8; 1568],
-    ml_kem_secret_key: &DecapsulationKey<MlKem1024Params>,
+    ml_kem_secret_key: &DecapsulationKey<MlKem1024>,
 ) -> [u8; 32] {
     let shared = ml_kem_secret_key
-        .decapsulate(ml_kem_ciphertext.into())
-        .expect("infallible");
+        .decapsulate(ml_kem_ciphertext.into());
     shared.into()
+}
+
+/// The 64-byte FIPS 203 seed `d || z` that ml-kem 0.3 expands a key from.
+fn ml_kem_seed(d: &[u8; 32], z: &[u8; 32]) -> Seed {
+    let mut seed = Seed::default();
+    seed[..32].copy_from_slice(d);
+    seed[32..].copy_from_slice(z);
+    seed
 }
 
 const DOM_SEP: &[u8] = b"OpenPGPCompositeKDFv1";
@@ -223,7 +227,7 @@ fn multi_key_combine(
 pub fn encrypt<R: CryptoRng + Rng>(
     mut rng: R,
     ecdh_public_key: &PublicKey,
-    ml_kem_public_key: &EncapsulationKey<MlKem1024Params>,
+    ml_kem_public_key: &EncapsulationKey<MlKem1024>,
     plain: &[u8],
 ) -> Result<(PublicKey, Box<[u8; 1568]>, Vec<u8>)> {
     // Maximum length for `plain` - FIXME: what should the maximum be, here?
@@ -272,9 +276,13 @@ fn x448_kem_encaps<R: CryptoRng + Rng>(
 
 fn ml_kem_encaps<R: CryptoRng + Rng>(
     mut rng: R,
-    public_key: &EncapsulationKey<MlKem1024Params>,
+    public_key: &EncapsulationKey<MlKem1024>,
 ) -> (Box<[u8; 1568]>, [u8; 32]) {
-    let (ciphertext, share) = public_key.encapsulate(&mut rng).expect("infallible");
+    // FIPS 203 ML-KEM.Encaps: 32 fresh random bytes, then the deterministic
+    // encapsulation (ml-kem 0.3 takes its RNG from rand_core 0.10).
+    let mut m = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(&mut *m);
+    let (ciphertext, share) = public_key.encapsulate_deterministic(&B32::from(*m));
     (Box::new(ciphertext.into()), share.into())
 }
 
