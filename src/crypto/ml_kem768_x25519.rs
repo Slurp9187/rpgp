@@ -180,8 +180,7 @@ fn ml_kem_768_decaps(
     ml_kem_ciphertext: &[u8; 1088],
     ml_kem_secret_key: &DecapsulationKey<MlKem768>,
 ) -> [u8; 32] {
-    let shared = ml_kem_secret_key
-        .decapsulate(ml_kem_ciphertext.into());
+    let shared = ml_kem_secret_key.decapsulate(ml_kem_ciphertext.into());
     shared.into()
 }
 
