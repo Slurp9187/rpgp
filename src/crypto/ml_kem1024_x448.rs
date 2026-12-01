@@ -176,8 +176,7 @@ fn ml_kem_1024_decaps(
     ml_kem_ciphertext: &[u8; 1568],
     ml_kem_secret_key: &DecapsulationKey<MlKem1024>,
 ) -> [u8; 32] {
-    let shared = ml_kem_secret_key
-        .decapsulate(ml_kem_ciphertext.into());
+    let shared = ml_kem_secret_key.decapsulate(ml_kem_ciphertext.into());
     shared.into()
 }
 
