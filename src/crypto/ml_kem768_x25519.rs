@@ -1,14 +1,11 @@
 use std::cmp::PartialEq;
 
 use log::debug;
-use ml_kem::{
-    kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey},
-    KemCore, MlKem768, MlKem768Params,
-};
+use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, MlKem768, Seed, B32};
 use rand::{CryptoRng, Rng};
 use sha3::{Digest, Sha3_256};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     crypto::{aes_kw, public_key::PublicKeyAlgorithm, Decryptor},
@@ -28,7 +25,7 @@ pub struct SecretKey {
     #[debug("..")]
     x25519: StaticSecret,
     #[debug("..")]
-    ml_kem: Box<DecapsulationKey<MlKem768Params>>,
+    ml_kem: Box<DecapsulationKey<MlKem768>>,
     /// Seed `d` and `z`
     #[debug("..")]
     ml_kem_seed: (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>),
@@ -81,7 +78,7 @@ impl SecretKey {
         rng.fill_bytes(&mut *d);
         rng.fill_bytes(&mut *z);
 
-        let (de, _) = MlKem768::generate_deterministic(&((*d).into()), &((*z).into()));
+        let de = decapsulation_key(&d, &z);
         Self {
             x25519,
             ml_kem: Box::new(de),
@@ -97,7 +94,7 @@ impl SecretKey {
         let d: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[..32].try_into().expect("fixed size"));
         let z: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[32..].try_into().expect("fixed size"));
 
-        let (ml_kem, _) = MlKem768::generate_deterministic(&((*d).into()), &((*z).into()));
+        let ml_kem = decapsulation_key(&d, &z);
 
         let x = x25519_dalek::StaticSecret::from(x25519);
 
@@ -126,7 +123,7 @@ pub struct EncryptionFields<'a> {
 
     /// Recipient public key (32 bytes)
     pub ecdh_pub_key: &'a x25519_dalek::PublicKey,
-    pub ml_kem_pub_key: &'a EncapsulationKey<MlKem768Params>,
+    pub ml_kem_pub_key: &'a EncapsulationKey<MlKem768>,
 
     /// Encrypted and wrapped session key
     pub encrypted_session_key: &'a [u8],
@@ -181,12 +178,23 @@ fn x25519_kem_decaps(
 
 fn ml_kem_768_decaps(
     ml_kem_ciphertext: &[u8; 1088],
-    ml_kem_secret_key: &DecapsulationKey<MlKem768Params>,
+    ml_kem_secret_key: &DecapsulationKey<MlKem768>,
 ) -> [u8; 32] {
-    let shared = ml_kem_secret_key
-        .decapsulate(ml_kem_ciphertext.into())
-        .expect("infallible");
+    let shared = ml_kem_secret_key.decapsulate(ml_kem_ciphertext.into());
     shared.into()
+}
+
+/// Expands the FIPS 203 seed `d || z` into an ML-KEM decapsulation key.
+///
+/// ml-kem 0.3 takes the 64-byte seed by value, and `Seed` is `Copy` with no
+/// wipe on drop, so the local copy is wiped here once the key is made.
+fn decapsulation_key(d: &[u8; 32], z: &[u8; 32]) -> DecapsulationKey<MlKem768> {
+    let mut seed = Seed::default();
+    seed[..32].copy_from_slice(d);
+    seed[32..].copy_from_slice(z);
+    let key = DecapsulationKey::<MlKem768>::from_seed(seed);
+    seed.as_mut_slice().zeroize();
+    key
 }
 
 const DOM_SEP: &[u8] = b"OpenPGPCompositeKDFv1";
@@ -227,7 +235,7 @@ fn multi_key_combine(
 pub fn encrypt<R: CryptoRng + Rng>(
     mut rng: R,
     ecdh_public_key: &x25519_dalek::PublicKey,
-    ml_kem_public_key: &EncapsulationKey<MlKem768Params>,
+    ml_kem_public_key: &EncapsulationKey<MlKem768>,
     plain: &[u8],
 ) -> Result<([u8; 32], Box<[u8; 1088]>, Vec<u8>)> {
     // Maximum length for `plain` - FIXME: what should the maximum be, here?
@@ -278,9 +286,14 @@ fn x25519_kem_encaps<R: CryptoRng + Rng>(
 
 fn ml_kem_encaps<R: CryptoRng + Rng>(
     mut rng: R,
-    public_key: &EncapsulationKey<MlKem768Params>,
+    public_key: &EncapsulationKey<MlKem768>,
 ) -> (Box<[u8; 1088]>, [u8; 32]) {
-    let (ciphertext, share) = public_key.encapsulate(&mut rng).expect("infallible");
+    // FIPS 203 ML-KEM.Encaps: 32 fresh random bytes, then the deterministic
+    // encapsulation (ml-kem 0.3 takes its RNG from rand_core 0.10).
+    let mut m = B32::default();
+    rng.fill_bytes(m.as_mut_slice());
+    let (ciphertext, share) = public_key.encapsulate_deterministic(&m);
+    m.as_mut_slice().zeroize();
     (Box::new(ciphertext.into()), share.into())
 }
 

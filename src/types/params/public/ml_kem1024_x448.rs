@@ -1,7 +1,7 @@
 use std::io::{self, BufRead};
 
 use cx448::x448;
-use ml_kem::{kem::EncapsulationKey, EncodedSizeUser, MlKem1024Params};
+use ml_kem::{EncapsulationKey, KeyExport, MlKem1024};
 
 use crate::{
     errors::{format_err, Result},
@@ -16,8 +16,8 @@ const X448_PUB_KEY_LENGTH: usize = 56;
 pub struct MlKem1024X448PublicParams {
     #[debug("{}", hex::encode(x448_key.as_bytes()))]
     pub x448_key: x448::PublicKey,
-    #[debug("{}", hex::encode(ml_kem_key.as_bytes()))]
-    pub ml_kem_key: Box<EncapsulationKey<MlKem1024Params>>,
+    #[debug("{}", hex::encode(ml_kem_key.to_bytes()))]
+    pub ml_kem_key: Box<EncapsulationKey<MlKem1024>>,
 }
 
 impl Eq for MlKem1024X448PublicParams {}
@@ -27,7 +27,9 @@ impl MlKem1024X448PublicParams {
         let x448_public_raw = i.read_arr::<{ X448_PUB_KEY_LENGTH }>()?;
 
         let ml_kem_raw = i.read_arr::<ML_KEM_PUB_KEY_LENGTH>()?;
-        let ml_kem_key = EncapsulationKey::from_bytes(&ml_kem_raw.into());
+        // FIPS 203's encapsulation key check (the modulus check) runs here.
+        let ml_kem_key = EncapsulationKey::new(&ml_kem_raw.into())
+            .map_err(|_| format_err!("invalid ML-KEM-1024 public key"))?;
 
         Ok(Self {
             x448_key: x448::PublicKey::from_bytes(&x448_public_raw)
@@ -40,7 +42,7 @@ impl MlKem1024X448PublicParams {
 impl Serialize for MlKem1024X448PublicParams {
     fn to_writer<W: io::Write>(&self, writer: &mut W) -> Result<()> {
         writer.write_all(self.x448_key.as_bytes())?;
-        writer.write_all(&self.ml_kem_key.as_bytes())?;
+        writer.write_all(&self.ml_kem_key.to_bytes())?;
         Ok(())
     }
 
@@ -51,9 +53,9 @@ impl Serialize for MlKem1024X448PublicParams {
 
 #[cfg(test)]
 mod tests {
-    use ml_kem::{KemCore, MlKem1024};
+    use ml_kem::{DecapsulationKey, Seed};
     use proptest::prelude::*;
-    use rand::SeedableRng;
+    use rand::{RngCore, SeedableRng};
 
     use super::*;
 
@@ -66,7 +68,11 @@ mod tests {
                 let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
 
                 let x = x448::Secret::new(&mut rng);
-                let (_, ml) = MlKem1024::generate(&mut rng);
+                let mut seed = Seed::default();
+                rng.fill_bytes(&mut seed);
+                let ml = DecapsulationKey::<MlKem1024>::from_seed(seed)
+                    .encapsulation_key()
+                    .clone();
 
                 MlKem1024X448PublicParams {
                     x448_key: (&x).into(),

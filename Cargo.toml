@@ -117,7 +117,7 @@ polyval = { version = "0.6.2", features = ["zeroize"] }
 cmac = { version = "0.7.2", features = ["zeroize"] }
 
 # PQC
-ml-kem = { version = "0.2.1", features = ["zeroize", "deterministic"], optional = true }
+ml-kem = { version = "0.3.4", features = ["zeroize", "hazmat"], optional = true }
 ml-dsa = { version = "0.1.1", default-features = false, features = ["alloc", "getrandom", "zeroize"], optional = true }
 slh-dsa = { version = "0.0.3", optional = true }
 shake = { version = "0.1", features = ["zeroize"], optional = true }
