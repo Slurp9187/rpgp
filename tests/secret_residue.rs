@@ -510,8 +510,9 @@ fn ml_dsa65_ml_kem768() {
 #[test]
 fn pkesk() {
     use pgp::{
-        composed::RawSessionKey, packet::PublicKeyEncryptedSessionKey, types::DecryptionKey,
-        types::EskType,
+        composed::RawSessionKey,
+        packet::PublicKeyEncryptedSessionKey,
+        types::{DecryptionKey, EskType},
     };
 
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
