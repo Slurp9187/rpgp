@@ -82,7 +82,7 @@ impl SecretKey {
         rng.fill_bytes(&mut *d);
         rng.fill_bytes(&mut *z);
 
-        let de = DecapsulationKey::<MlKem1024>::from_seed(ml_kem_seed(&d, &z));
+        let de = decapsulation_key(&d, &z);
 
         Self {
             x448,
@@ -99,7 +99,7 @@ impl SecretKey {
         let d: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[..32].try_into().expect("fixed size"));
         let z: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[32..].try_into().expect("fixed size"));
 
-        let ml_kem = DecapsulationKey::<MlKem1024>::from_seed(ml_kem_seed(&d, &z));
+        let ml_kem = decapsulation_key(&d, &z);
 
         let x = Secret::from(x448);
 
@@ -187,12 +187,17 @@ fn ml_kem_1024_decaps(
     shared.into()
 }
 
-/// The 64-byte FIPS 203 seed `d || z` that ml-kem 0.3 expands a key from.
-fn ml_kem_seed(d: &[u8; 32], z: &[u8; 32]) -> Seed {
+/// Expands the FIPS 203 seed `d || z` into an ML-KEM decapsulation key.
+///
+/// ml-kem 0.3 takes the 64-byte seed by value, and `Seed` is `Copy` with no
+/// wipe on drop, so the local copy is wiped here once the key is made.
+fn decapsulation_key(d: &[u8; 32], z: &[u8; 32]) -> DecapsulationKey<MlKem1024> {
     let mut seed = Seed::default();
     seed[..32].copy_from_slice(d);
     seed[32..].copy_from_slice(z);
-    seed
+    let key = DecapsulationKey::<MlKem1024>::from_seed(seed);
+    seed.as_mut_slice().zeroize();
+    key
 }
 
 const DOM_SEP: &[u8] = b"OpenPGPCompositeKDFv1";
@@ -286,9 +291,10 @@ fn ml_kem_encaps<R: CryptoRng + Rng>(
 ) -> (Box<[u8; 1568]>, [u8; 32]) {
     // FIPS 203 ML-KEM.Encaps: 32 fresh random bytes, then the deterministic
     // encapsulation (ml-kem 0.3 takes its RNG from rand_core 0.10).
-    let mut m = Zeroizing::new([0u8; 32]);
-    rng.fill_bytes(&mut *m);
-    let (ciphertext, share) = public_key.encapsulate_deterministic(&B32::from(*m));
+    let mut m = B32::default();
+    rng.fill_bytes(m.as_mut_slice());
+    let (ciphertext, share) = public_key.encapsulate_deterministic(&m);
+    m.as_mut_slice().zeroize();
     (Box::new(ciphertext.into()), share.into())
 }
 

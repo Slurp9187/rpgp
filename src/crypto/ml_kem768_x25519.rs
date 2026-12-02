@@ -5,7 +5,7 @@ use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, MlKem768, Seed, B3
 use rand::{CryptoRng, Rng};
 use sha3::{Digest, Sha3_256};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     crypto::{aes_kw, public_key::PublicKeyAlgorithm, Decryptor},
@@ -78,7 +78,7 @@ impl SecretKey {
         rng.fill_bytes(&mut *d);
         rng.fill_bytes(&mut *z);
 
-        let de = DecapsulationKey::<MlKem768>::from_seed(ml_kem_seed(&d, &z));
+        let de = decapsulation_key(&d, &z);
         Self {
             x25519,
             ml_kem: Box::new(de),
@@ -94,7 +94,7 @@ impl SecretKey {
         let d: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[..32].try_into().expect("fixed size"));
         let z: Zeroizing<[u8; 32]> = Zeroizing::new(ml_kem[32..].try_into().expect("fixed size"));
 
-        let ml_kem = DecapsulationKey::<MlKem768>::from_seed(ml_kem_seed(&d, &z));
+        let ml_kem = decapsulation_key(&d, &z);
 
         let x = x25519_dalek::StaticSecret::from(x25519);
 
@@ -184,12 +184,17 @@ fn ml_kem_768_decaps(
     shared.into()
 }
 
-/// The 64-byte FIPS 203 seed `d || z` that ml-kem 0.3 expands a key from.
-fn ml_kem_seed(d: &[u8; 32], z: &[u8; 32]) -> Seed {
+/// Expands the FIPS 203 seed `d || z` into an ML-KEM decapsulation key.
+///
+/// ml-kem 0.3 takes the 64-byte seed by value, and `Seed` is `Copy` with no
+/// wipe on drop, so the local copy is wiped here once the key is made.
+fn decapsulation_key(d: &[u8; 32], z: &[u8; 32]) -> DecapsulationKey<MlKem768> {
     let mut seed = Seed::default();
     seed[..32].copy_from_slice(d);
     seed[32..].copy_from_slice(z);
-    seed
+    let key = DecapsulationKey::<MlKem768>::from_seed(seed);
+    seed.as_mut_slice().zeroize();
+    key
 }
 
 const DOM_SEP: &[u8] = b"OpenPGPCompositeKDFv1";
@@ -285,9 +290,10 @@ fn ml_kem_encaps<R: CryptoRng + Rng>(
 ) -> (Box<[u8; 1088]>, [u8; 32]) {
     // FIPS 203 ML-KEM.Encaps: 32 fresh random bytes, then the deterministic
     // encapsulation (ml-kem 0.3 takes its RNG from rand_core 0.10).
-    let mut m = Zeroizing::new([0u8; 32]);
-    rng.fill_bytes(&mut *m);
-    let (ciphertext, share) = public_key.encapsulate_deterministic(&B32::from(*m));
+    let mut m = B32::default();
+    rng.fill_bytes(m.as_mut_slice());
+    let (ciphertext, share) = public_key.encapsulate_deterministic(&m);
+    m.as_mut_slice().zeroize();
     (Box::new(ciphertext.into()), share.into())
 }
 
