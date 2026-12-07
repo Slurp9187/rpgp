@@ -1,15 +1,15 @@
 use std::cmp::PartialEq;
 
 use log::debug;
-use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, MlKem768, Seed, B32};
-use rand::{CryptoRng, Rng};
+use ml_kem::{B32, Decapsulate, DecapsulationKey, EncapsulationKey, MlKem768, Seed};
+use rand::CryptoRng;
 use sha3::{Digest, Sha3_256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    crypto::{aes_kw, public_key::PublicKeyAlgorithm, Decryptor},
-    errors::{ensure, Result},
+    crypto::{Decryptor, aes_kw, public_key::PublicKeyAlgorithm},
+    errors::{Result, ensure},
     ser::Serialize,
     types::MlKem768X25519PublicParams,
 };
@@ -67,7 +67,7 @@ impl Serialize for SecretKey {
 
 impl SecretKey {
     /// Generate a `SecretKey`.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R) -> Self {
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
         let mut secret_key_bytes = Zeroizing::new([0u8; 32]);
         rng.fill_bytes(&mut *secret_key_bytes);
         let x25519 = StaticSecret::from(*secret_key_bytes);
@@ -190,8 +190,9 @@ fn ml_kem_768_decaps(
 /// wipe on drop, so the local copy is wiped here once the key is made.
 fn decapsulation_key(d: &[u8; 32], z: &[u8; 32]) -> DecapsulationKey<MlKem768> {
     let mut seed = Seed::default();
-    seed[..32].copy_from_slice(d);
-    seed[32..].copy_from_slice(z);
+    let (seed_d, seed_z) = seed.split_at_mut(32);
+    seed_d.copy_from_slice(d);
+    seed_z.copy_from_slice(z);
     let key = DecapsulationKey::<MlKem768>::from_seed(seed);
     seed.as_mut_slice().zeroize();
     key
@@ -232,8 +233,8 @@ fn multi_key_combine(
 /// - ecdh_ciphertext
 /// - ml_kem_ciphertext
 /// - encrypted data
-pub fn encrypt<R: CryptoRng + Rng>(
-    mut rng: R,
+pub fn encrypt<R: CryptoRng + ?Sized>(
+    rng: &mut R,
     ecdh_public_key: &x25519_dalek::PublicKey,
     ml_kem_public_key: &EncapsulationKey<MlKem768>,
     plain: &[u8],
@@ -247,9 +248,9 @@ pub fn encrypt<R: CryptoRng + Rng>(
     );
 
     // Compute (ecdhCipherText, ecdhKeyShare) := ECDH-KEM.Encaps(ecdhPublicKey)
-    let (ecdh_ciphertext, ecdh_key_share) = x25519_kem_encaps(&mut rng, ecdh_public_key);
+    let (ecdh_ciphertext, ecdh_key_share) = x25519_kem_encaps(rng, ecdh_public_key);
     // Compute (mlkemCipherText, mlkemKeyShare) := ML-KEM.Encaps(mlkemPublicKey)
-    let (ml_kem_ciphertext, ml_kem_key_share) = ml_kem_encaps(&mut rng, ml_kem_public_key);
+    let (ml_kem_ciphertext, ml_kem_key_share) = ml_kem_encaps(rng, ml_kem_public_key);
     // Compute KEK := multiKeyCombine(mlkemKeyShare, mlkemCipherText, mlkemPublicKey, ecdhKeyShare,
     //                        ecdhCipherText, ecdhPublicKey, algId, 256)
 
@@ -268,8 +269,8 @@ pub fn encrypt<R: CryptoRng + Rng>(
 }
 
 /// <https://www.rfc-editor.org/info/rfc9980/#name-x25519-kem>
-fn x25519_kem_encaps<R: CryptoRng + Rng>(
-    mut rng: R,
+fn x25519_kem_encaps<R: CryptoRng + ?Sized>(
+    rng: &mut R,
     public_key: &x25519_dalek::PublicKey,
 ) -> ([u8; 32], [u8; 32]) {
     // Generate an ephemeral key pair {v, V} via V = X25519(v,U(P)) where v is a randomly generated octet string with a length of 32 octets
@@ -284,8 +285,8 @@ fn x25519_kem_encaps<R: CryptoRng + Rng>(
     (ephemeral_public.to_bytes(), shared_secret.to_bytes())
 }
 
-fn ml_kem_encaps<R: CryptoRng + Rng>(
-    mut rng: R,
+fn ml_kem_encaps<R: CryptoRng + ?Sized>(
+    rng: &mut R,
     public_key: &EncapsulationKey<MlKem768>,
 ) -> (Box<[u8; 1088]>, [u8; 32]) {
     // FIPS 203 ML-KEM.Encaps: 32 fresh random bytes, then the deterministic
@@ -299,9 +300,9 @@ fn ml_kem_encaps<R: CryptoRng + Rng>(
 
 #[cfg(test)]
 mod tests {
+    use chacha20::{ChaCha8Rng, ChaCha20Rng as ChaChaRng};
     use proptest::prelude::*;
-    use rand::{RngCore, SeedableRng};
-    use rand_chacha::{ChaCha8Rng, ChaChaRng};
+    use rand::{Rng, SeedableRng};
 
     use super::*;
 

@@ -20,15 +20,15 @@ pub use self::{
 mod tests {
     use std::io::{BufReader, Read};
 
+    use chacha20::ChaCha8Rng;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
     use testresult::TestResult;
 
     use crate::{
         composed::{Message, MessageBuilder},
         packet::DataMode,
         types::CompressionAlgorithm,
-        util::test::{check_strings, random_string, ChaosReader},
+        util::test::{ChaosReader, check_strings, random_string},
     };
 
     #[test]
@@ -49,7 +49,7 @@ mod tests {
                     MessageBuilder::from_bytes("test.txt", buf.clone()).to_vec(&mut rng)?
                 };
 
-                let reader = ChaosReader::new(rng.clone(), message.clone());
+                let reader = ChaosReader::new(rng.fork(), message.clone());
                 let mut reader = BufReader::new(reader);
                 let mut msg = Message::from_bytes(&mut reader).unwrap();
 
@@ -57,7 +57,7 @@ mod tests {
                 msg.read_to_string(&mut out)?;
                 check_strings(out, buf);
 
-                let header = msg.literal_data_header().unwrap();
+                let header = msg.literal_data_header().unwrap().unwrap();
                 assert_eq!(header.file_name(), &b""[..]);
                 assert_eq!(header.mode(), DataMode::Binary);
             }
@@ -91,7 +91,7 @@ mod tests {
                             builder.compression(CompressionAlgorithm::ZIP);
                             builder.to_armored_string(&mut rng, Default::default())?
                         };
-                        let reader = ChaosReader::new(rng.clone(), message.clone());
+                        let reader = ChaosReader::new(rng.fork(), message.clone());
                         let mut reader = BufReader::new(reader);
                         let (message, _) = Message::from_armor(&mut reader)?;
 
@@ -101,7 +101,7 @@ mod tests {
 
                         check_strings(out, buf);
 
-                        let header = decompressed_message.literal_data_header().unwrap();
+                        let header = decompressed_message.literal_data_header().unwrap().unwrap();
                         assert_eq!(header.file_name(), &b""[..]);
                         assert_eq!(header.mode(), DataMode::Binary);
                     } else {
@@ -112,7 +112,7 @@ mod tests {
                         }
                         let message = builder.to_vec(&mut rng)?;
 
-                        let reader = ChaosReader::new(rng.clone(), message.clone());
+                        let reader = ChaosReader::new(rng.fork(), message.clone());
                         let mut reader = BufReader::new(reader);
                         let message = Message::from_bytes(&mut reader)?;
 
@@ -122,7 +122,7 @@ mod tests {
 
                         check_strings(out, buf);
 
-                        let header = decompressed_message.literal_data_header().unwrap();
+                        let header = decompressed_message.literal_data_header().unwrap().unwrap();
                         assert_eq!(header.file_name(), &b""[..]);
                         assert_eq!(header.mode(), DataMode::Binary);
                     }

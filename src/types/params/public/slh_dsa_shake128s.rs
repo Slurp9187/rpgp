@@ -3,7 +3,7 @@ use std::io::{self, BufRead};
 use slh_dsa::Shake128s;
 
 use crate::{
-    errors::{format_err, Result},
+    errors::{Result, format_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
 };
@@ -50,7 +50,7 @@ mod tests {
 
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             fn from_seed(seed: u64) -> SlhDsaShake128sPublicParams {
-                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
 
                 let key = crate::crypto::slh_dsa_shake128s::SecretKey::generate(&mut rng);
 

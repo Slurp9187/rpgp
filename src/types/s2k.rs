@@ -2,13 +2,13 @@ use std::io::{self, BufRead};
 
 use byteorder::WriteBytesExt;
 use bytes::Bytes;
-use rand::{CryptoRng, Rng};
+use rand::{CryptoRng, RngExt};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     composed::RawSessionKey,
     crypto::{aead::AeadAlgorithm, hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
-    errors::{bail, ensure, unimplemented_err, Result},
+    errors::{Result, bail, ensure, unimplemented_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
     types::KeyVersion,
@@ -97,13 +97,13 @@ impl S2kParams {
     /// - AES256
     /// - CFB
     /// - Iterated and Salted with 224 rounds
-    pub fn new_default<R: Rng + CryptoRng>(mut rng: R, key_version: KeyVersion) -> Self {
+    pub fn new_default<R: CryptoRng + ?Sized>(rng: &mut R, key_version: KeyVersion) -> Self {
         match key_version {
             KeyVersion::V6 => {
                 let sym_alg = SymmetricKeyAlgorithm::AES256;
                 let aead_mode = AeadAlgorithm::Ocb;
 
-                let mut nonce = vec![0u8; aead_mode.nonce_size()];
+                let mut nonce = vec![0u8; aead_mode.nonce_size().expect("Defined for Ocb")];
                 rng.fill(&mut nonce[..]);
 
                 let mut salt = [0u8; 16];
@@ -294,29 +294,34 @@ impl StringToKey {
                     count -= data_size;
                 }
 
-                if count < salt.len() {
-                    hasher.update(&salt[..count]);
+                if let Some(head) = salt.get(..count) {
+                    hasher.update(head);
                 } else {
                     hasher.update(salt);
                     count -= salt.len();
-                    hasher.update(&passphrase[..count]);
+                    let Some(head) = passphrase.get(..count) else {
+                        bail!("S2K count exceeds the salted passphrase");
+                    };
+                    hasher.update(head);
                 }
             }
             _ => unimplemented_err!("S2K {:?} is not available", self),
         }
 
         let mut hash = hasher.finalize();
-        out.copy_from_slice(&hash[..out.len()]);
+        for (byte, hashed) in out.iter_mut().zip(hash.iter()) {
+            *byte = *hashed;
+        }
         hash.zeroize();
         Ok(())
     }
 
-    pub fn new_default<R: CryptoRng + Rng>(rng: R) -> Self {
+    pub fn new_default<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
         StringToKey::new_iterated(rng, HashAlgorithm::default(), DEFAULT_ITER_SALTED_COUNT)
     }
 
-    pub fn new_iterated<R: CryptoRng + Rng>(
-        mut rng: R,
+    pub fn new_iterated<R: CryptoRng + ?Sized>(
+        rng: &mut R,
         hash_alg: HashAlgorithm,
         count: u8,
     ) -> Self {
@@ -344,14 +349,14 @@ impl StringToKey {
     /// use pgp::types::StringToKey;
     ///
     /// // First (high memory = 2 GiB) recommended parameter choice
-    /// let s2k = StringToKey::new_argon2(rand::thread_rng(), 1, 4, 21);
+    /// let s2k = StringToKey::new_argon2(&mut rand::rng(), 1, 4, 21);
     /// // Second (low memory = 64 MiB) recommended parameter choice
-    /// let s2k = StringToKey::new_argon2(rand::thread_rng(), 3, 4, 16);
+    /// let s2k = StringToKey::new_argon2(&mut rand::rng(), 3, 4, 16);
     /// ```
     ///
     /// - [RFC 9106 &sect; 4.5 - Argon2 Parameter Choice](https://www.rfc-editor.org/rfc/rfc9106#section-4-5)
     /// - [RFC 9580 &sect; 3.7.1.4 - Argon2 S2K Specifier Type 4](https://www.rfc-editor.org/rfc/rfc9580#section-3.7.1.4)
-    pub fn new_argon2<R: CryptoRng + Rng>(mut rng: R, t: u8, p: u8, m_enc: u8) -> Self {
+    pub fn new_argon2<R: CryptoRng + ?Sized>(rng: &mut R, t: u8, p: u8, m_enc: u8) -> Self {
         let mut salt = [0u8; 16];
         rng.fill(&mut salt[..]);
 
@@ -373,12 +378,12 @@ impl StringToKey {
 
     /// true, if this StringToKey uses a salt
     pub fn uses_salt(&self) -> bool {
-        matches![
+        matches!(
             self,
             StringToKey::Salted { .. }
                 | StringToKey::IteratedAndSalted { .. }
                 | StringToKey::Argon2 { .. }
-        ]
+        )
     }
 
     /// RFC 9580 limits the use of S2K KDF results that are based on MD5, SHA-1, or RIPEMD-160.
@@ -419,18 +424,10 @@ impl StringToKey {
                 let Some(digest_size) = hash_alg.digest_size() else {
                     bail!("invalid hash algorithm: {}", hash_alg);
                 };
-                let rounds = (key_size as f32 / digest_size as f32).ceil() as usize;
-
                 let mut key = Zeroizing::new(vec![0u8; key_size]);
 
-                for round in 0..rounds {
-                    let start = round * digest_size;
-                    let end = if round == rounds - 1 {
-                        key_size
-                    } else {
-                        (round + 1) * digest_size
-                    };
-                    self.hash_round(*hash_alg, round, passphrase, &mut key[start..end])?;
+                for (round, chunk) in key.chunks_mut(digest_size).enumerate() {
+                    self.hash_round(*hash_alg, round, passphrase, chunk)?;
                 }
 
                 key
@@ -640,12 +637,12 @@ impl Serialize for StringToKey {
 
 #[cfg(test)]
 mod tests {
+    use chacha20::ChaCha8Rng;
     use proptest::prelude::*;
     use rand::{
-        distributions::{Alphanumeric, DistString},
         SeedableRng,
+        distr::{Alphanumeric, SampleString},
     };
-    use rand_chacha::ChaCha8Rng;
 
     use super::*;
 

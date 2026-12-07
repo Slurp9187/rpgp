@@ -24,11 +24,11 @@ fn modes_wipe_state() {
     wipes_on_drop::<cfb_mode::Encryptor<aes::Aes256>>();
     wipes_on_drop::<cfb_mode::Decryptor<aes::Aes256>>();
     wipes_on_drop::<ctr::Ctr32BE<aes::Aes256>>();
-    wipes_on_drop::<cmac::CmacCore<aes::Aes256>>();
+    wipes_on_drop::<cmac::block_api::CmacCore<aes::Aes256>>();
 }
 
 // Not checked here: the `zeroize` features of aes-gcm and ghash only wipe temporary key copies
-// in `new`, which no type-level check can see. polyval 0.6's `zeroize` only helps its soft
+// in `new`, which no type-level check can see. polyval's `zeroize` only helps its soft
 // backend: on x86 the autodetect backend holds the state in a `ManuallyDrop` union and never
 // drops it (`needs_drop::<polyval::Polyval>()` is false either way), and the aarch64 (pmull)
 // backend has no wipe.

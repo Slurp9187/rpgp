@@ -49,7 +49,7 @@ impl Serialize for MlDsa65Ed25519PublicParams {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
-    use rand::{RngCore, SeedableRng};
+    use rand::{Rng, SeedableRng};
 
     use super::*;
 
@@ -59,7 +59,7 @@ mod tests {
 
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             fn from_seed(seed: u64) -> MlDsa65Ed25519PublicParams {
-                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
 
                 let x = ed25519_dalek::SigningKey::generate(&mut rng);
                 let mut ml_seed = [0u8; 32];

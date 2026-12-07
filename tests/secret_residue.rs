@@ -16,11 +16,12 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
+use chacha20::ChaCha8Rng;
 use pgp::{
     composed::{
         Deserializable, DetachedSignature, EncryptionCaps, KeyType, MessageBuilder,
@@ -31,7 +32,6 @@ use pgp::{
     types::{KeyVersion, Password, PlainSecretParams, S2kParams, StringToKey},
 };
 use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
 
 // ---------------------------------------------------------------------------------------------
 // The recording allocator
@@ -223,7 +223,7 @@ fn secrets_of(key: &SignedSecretKey, pw: &Password) -> Secrets {
 fn raw_secret(plain: &PlainSecretParams) -> Vec<u8> {
     use pgp::crypto::{ecdh, eddsa_legacy};
     match plain {
-        PlainSecretParams::RSA(k) => k.to_bytes().1,
+        PlainSecretParams::RSA(k) => k.to_bytes().expect("RSA key bytes").1,
         PlainSecretParams::Ed25519(k) => k.as_bytes().to_vec(),
         PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed25519(k)) => {
             k.as_bytes().to_vec()
@@ -285,7 +285,7 @@ fn protect(key: &mut SignedSecretKey, how: Protection) {
         Protection::None => unreachable!(),
         Protection::Cfb => {
             let mut iv = vec![0u8; 16];
-            rand::Rng::fill(rng, &mut iv[..]);
+            rand::RngExt::fill(rng, &mut iv[..]);
             S2kParams::Cfb {
                 sym_alg: SymmetricKeyAlgorithm::AES256,
                 s2k: StringToKey::new_iterated(&mut *rng, HashAlgorithm::Sha256, 96),
@@ -294,7 +294,7 @@ fn protect(key: &mut SignedSecretKey, how: Protection) {
         }
         Protection::Argon2Aead => {
             let mut nonce = vec![0u8; 15];
-            rand::Rng::fill(rng, &mut nonce[..]);
+            rand::RngExt::fill(rng, &mut nonce[..]);
             S2kParams::Aead {
                 sym_alg: SymmetricKeyAlgorithm::AES256,
                 aead_mode: pgp::crypto::aead::AeadAlgorithm::Ocb,
@@ -541,7 +541,9 @@ fn pkesk() {
                 let mut rng = ChaCha8Rng::seed_from_u64(8);
                 let sk = RawSessionKey::from(&SESSION_KEY[..]);
                 if version == KeyVersion::V6 {
-                    let p = PublicKeyEncryptedSessionKey::from_session_key_v6(&mut rng, &sk, enc);
+                    let p = PublicKeyEncryptedSessionKey::from_session_key_v6(
+                        &mut rng, &sk, enc, false,
+                    );
                     (p.unwrap(), EskType::V6)
                 } else {
                     let p = PublicKeyEncryptedSessionKey::from_session_key_v3(
@@ -549,6 +551,7 @@ fn pkesk() {
                         &sk,
                         SymmetricKeyAlgorithm::AES256,
                         enc,
+                        false,
                     );
                     (p.unwrap(), EskType::V3_4)
                 }
@@ -598,7 +601,7 @@ fn pkesk() {
 #[test]
 fn skesk() {
     use pgp::{
-        composed::{decrypt_session_key_with_password, Message, RawSessionKey},
+        composed::{Message, RawSessionKey, decrypt_session_key_with_password},
         crypto::aead::{AeadAlgorithm, ChunkSize},
         packet::SymKeyEncryptedSessionKey,
     };
@@ -607,7 +610,7 @@ fn skesk() {
     let mut results = Vec::new();
     let pw = || Password::from(PASSPHRASE);
     let s2k_iterated =
-        || StringToKey::new_iterated(ChaCha8Rng::seed_from_u64(4), HashAlgorithm::Sha256, 96);
+        || StringToKey::new_iterated(&mut ChaCha8Rng::seed_from_u64(4), HashAlgorithm::Sha256, 96);
     let s2k_argon2 = || StringToKey::Argon2 {
         salt: [5; 16],
         t: 1,
@@ -636,7 +639,7 @@ fn skesk() {
     let make_v6 = || {
         let sk = RawSessionKey::from(&SESSION_KEY[..]);
         SymKeyEncryptedSessionKey::encrypt_v6(
-            ChaCha8Rng::seed_from_u64(6),
+            &mut ChaCha8Rng::seed_from_u64(6),
             &pw(),
             &sk,
             s2k_argon2(),
@@ -710,18 +713,18 @@ fn crypto_keys_wipe_on_drop() {
     let rng = || ChaCha8Rng::seed_from_u64(11);
 
     // SLH-DSA: the secret half is SK.seed || SK.prf, the first half of the serialized key.
-    let k = slh_dsa_shake128s::SecretKey::generate(rng());
+    let k = slh_dsa_shake128s::SecretKey::generate(&mut rng());
     let b = zeroize::Zeroizing::new(k.to_bytes());
     check("SLH-DSA-SHAKE-128s", &b[..32], Box::new(k));
-    let k = slh_dsa_shake128f::SecretKey::generate(rng());
+    let k = slh_dsa_shake128f::SecretKey::generate(&mut rng());
     let b = zeroize::Zeroizing::new(k.to_bytes());
     check("SLH-DSA-SHAKE-128f", &b[..32], Box::new(k));
-    let k = slh_dsa_shake256s::SecretKey::generate(rng());
+    let k = slh_dsa_shake256s::SecretKey::generate(&mut rng());
     let b = zeroize::Zeroizing::new(k.to_bytes());
     check("SLH-DSA-SHAKE-256s", &b[..64], Box::new(k));
 
     // ML-KEM-1024+X448: the X448 half.
-    let k = ml_kem1024_x448::SecretKey::generate(rng());
+    let k = ml_kem1024_x448::SecretKey::generate(&mut rng());
     let x = zeroize::Zeroizing::new(*k.as_bytes().0);
     check("ML-KEM-1024+X448 (X448 half)", &x[..], Box::new(k));
 

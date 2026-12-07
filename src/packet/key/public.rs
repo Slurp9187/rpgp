@@ -1,9 +1,9 @@
 use std::io::BufRead;
 
-use byteorder::{BigEndian, ByteOrder, WriteBytesExt};
-use digest::generic_array::GenericArray;
+use byteorder::{BigEndian, WriteBytesExt};
+use hybrid_array::Array;
 use md5::Md5;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use rsa::traits::PublicKeyParts;
 use sha1_checked::Sha1;
 use sha2::Sha256;
@@ -14,7 +14,7 @@ use crate::{
         hash::{HashAlgorithm, KnownDigest},
         public_key::PublicKeyAlgorithm,
     },
-    errors::{bail, ensure, ensure_eq, unimplemented_err, unsupported_err, Result},
+    errors::{Result, bail, ensure, ensure_eq, unimplemented_err, unsupported_err},
     packet::{
         KeyFlags, PacketHeader, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
     },
@@ -113,9 +113,9 @@ impl PublicKey {
 }
 
 impl EncryptionKey for PublicKey {
-    fn encrypt<R: rand::CryptoRng + rand::Rng>(
+    fn encrypt<R: rand::CryptoRng + ?Sized>(
         &self,
-        rng: R,
+        rng: &mut R,
         plain: &[u8],
         typ: EskType,
     ) -> Result<PkeskBytes> {
@@ -184,9 +184,9 @@ impl PublicSubkey {
     }
 
     /// Produce a Subkey Binding Signature (Type ID 0x18), to bind this subkey to a primary key
-    pub fn sign<R: CryptoRng + Rng, S, K>(
+    pub fn sign<R: CryptoRng + ?Sized, S, K>(
         &self,
-        rng: R,
+        rng: &mut R,
         primary_sec_key: &S,
         primary_pub_key: &K,
         key_pw: &Password,
@@ -242,9 +242,9 @@ impl PublicSubkey {
 }
 
 impl EncryptionKey for PublicSubkey {
-    fn encrypt<R: rand::CryptoRng + rand::Rng>(
+    fn encrypt<R: rand::CryptoRng + ?Sized>(
         &self,
-        rng: R,
+        rng: &mut R,
         plain: &[u8],
         typ: EskType,
     ) -> Result<PkeskBytes> {
@@ -429,9 +429,9 @@ impl PubKeyInner {
     /// Signs a direct key signature or a revocation.
     #[allow(dead_code)]
     // TODO: Expose in public API
-    fn sign<R: CryptoRng + Rng, S>(
+    fn sign<R: CryptoRng + ?Sized, S>(
         &self,
-        mut rng: R,
+        rng: &mut R,
         key: &S,
         key_pw: &Password,
         sig_type: SignatureType,
@@ -439,7 +439,7 @@ impl PubKeyInner {
     where
         S: SigningKey + Serialize,
     {
-        let mut config = SignatureConfig::from_key(&mut rng, key, sig_type)?;
+        let mut config = SignatureConfig::from_key(rng, key, sig_type)?;
         config.hashed_subpackets = vec![
             Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
             Subpacket::regular(SubpacketData::IssuerFingerprint(key.fingerprint()))?,
@@ -467,20 +467,20 @@ impl PubKeyInner {
     }
 }
 
-pub(crate) fn encrypt<R: rand::CryptoRng + rand::Rng, K: KeyDetails>(
+pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
     key: &K,
-    mut rng: R,
+    rng: &mut R,
     plain: &[u8],
     typ: EskType,
 ) -> Result<PkeskBytes> {
     match key.public_params() {
-        PublicParams::RSA(ref params) => crypto::rsa::encrypt(rng, &params.key, plain),
+        PublicParams::RSA(params) => crypto::rsa::encrypt(rng, &params.key, plain),
         PublicParams::EdDSALegacy { .. } => bail!("EdDSALegacy is only used for signing"),
         PublicParams::Ed25519 { .. } => bail!("Ed25519 is only used for signing"),
         PublicParams::Ed448 { .. } => bail!("Ed448 is only used for signing"),
         PublicParams::ECDSA { .. } => bail!("ECDSA is only used for signing"),
-        PublicParams::ECDH(ref params) => match params {
-            EcdhPublicParams::Unsupported { ref curve, .. } => {
+        PublicParams::ECDH(params) => match params {
+            EcdhPublicParams::Unsupported { curve, .. } => {
                 unsupported_err!("ECDH over curve {:?} is unsupported", curve)
             }
             _ => {
@@ -511,20 +511,22 @@ pub(crate) fn encrypt<R: rand::CryptoRng + rand::Rng, K: KeyDetails>(
                 crypto::ecdh::encrypt(rng, params, key.fingerprint().as_bytes(), plain)
             }
         },
-        PublicParams::X25519(ref params) => {
+        PublicParams::X25519(params) => {
             let (sym_alg, plain) = match typ {
                 EskType::V6 => (None, plain),
                 EskType::V3_4 => {
-                    ensure!(!plain.is_empty(), "plain may not be empty");
+                    let Some((&sym_alg, rest)) = plain.split_first() else {
+                        bail!("plain may not be empty");
+                    };
 
                     (
-                        Some(plain[0].into()), // byte 0 is the symmetric algorithm
-                        &plain[1..],           // strip symmetric algorithm
+                        Some(sym_alg.into()), // byte 0 is the symmetric algorithm
+                        rest,                 // strip symmetric algorithm
                     )
                 }
             };
 
-            let (ephemeral, session_key) = crypto::x25519::encrypt(&mut rng, &params.key, plain)?;
+            let (ephemeral, session_key) = crypto::x25519::encrypt(rng, &params.key, plain)?;
 
             Ok(PkeskBytes::X25519 {
                 ephemeral,
@@ -532,20 +534,22 @@ pub(crate) fn encrypt<R: rand::CryptoRng + rand::Rng, K: KeyDetails>(
                 sym_alg,
             })
         }
-        PublicParams::X448(ref params) => {
+        PublicParams::X448(params) => {
             let (sym_alg, plain) = match typ {
                 EskType::V6 => (None, plain),
                 EskType::V3_4 => {
-                    ensure!(!plain.is_empty(), "plain may not be empty");
+                    let Some((&sym_alg, rest)) = plain.split_first() else {
+                        bail!("plain may not be empty");
+                    };
 
                     (
-                        Some(plain[0].into()), // byte 0 is the symmetric algorithm
-                        &plain[1..],           // strip symmetric algorithm
+                        Some(sym_alg.into()), // byte 0 is the symmetric algorithm
+                        rest,                 // strip symmetric algorithm
                     )
                 }
             };
 
-            let (ephemeral, session_key) = crypto::x448::encrypt(&mut rng, params, plain)?;
+            let (ephemeral, session_key) = crypto::x448::encrypt(rng, params, plain)?;
 
             Ok(PkeskBytes::X448 {
                 ephemeral,
@@ -556,22 +560,24 @@ pub(crate) fn encrypt<R: rand::CryptoRng + rand::Rng, K: KeyDetails>(
         PublicParams::Elgamal { .. } => unimplemented_err!("encryption with Elgamal"),
         PublicParams::DSA { .. } => bail!("DSA is only used for signing"),
         #[cfg(feature = "pqc")]
-        PublicParams::MlKem768X25519(ref params) => {
+        PublicParams::MlKem768X25519(params) => {
             let (sym_alg, plain) = match typ {
                 EskType::V6 => (None, plain),
                 EskType::V3_4 => {
-                    ensure!(!plain.is_empty(), "plain may not be empty");
+                    let Some((&sym_alg, rest)) = plain.split_first() else {
+                        bail!("plain may not be empty");
+                    };
 
                     (
-                        Some(plain[0].into()), // byte 0 is the symmetric algorithm
-                        &plain[1..],           // strip symmetric algorithm
+                        Some(sym_alg.into()), // byte 0 is the symmetric algorithm
+                        rest,                 // strip symmetric algorithm
                     )
                 }
             };
 
             let (ecdh_ciphertext, ml_kem_ciphertext, session_key) =
                 crypto::ml_kem768_x25519::encrypt(
-                    &mut rng,
+                    rng,
                     &params.x25519_key,
                     &params.ml_kem_key,
                     plain,
@@ -585,26 +591,23 @@ pub(crate) fn encrypt<R: rand::CryptoRng + rand::Rng, K: KeyDetails>(
             })
         }
         #[cfg(feature = "pqc")]
-        PublicParams::MlKem1024X448(ref params) => {
+        PublicParams::MlKem1024X448(params) => {
             let (sym_alg, plain) = match typ {
                 EskType::V6 => (None, plain),
                 EskType::V3_4 => {
-                    ensure!(!plain.is_empty(), "plain may not be empty");
+                    let Some((&sym_alg, rest)) = plain.split_first() else {
+                        bail!("plain may not be empty");
+                    };
 
                     (
-                        Some(plain[0].into()), // byte 0 is the symmetric algorithm
-                        &plain[1..],           // strip symmetric algorithm
+                        Some(sym_alg.into()), // byte 0 is the symmetric algorithm
+                        rest,                 // strip symmetric algorithm
                     )
                 }
             };
 
             let (ecdh_ciphertext, ml_kem_ciphertext, session_key) =
-                crypto::ml_kem1024_x448::encrypt(
-                    &mut rng,
-                    &params.x448_key,
-                    &params.ml_kem_key,
-                    plain,
-                )?;
+                crypto::ml_kem1024_x448::encrypt(rng, &params.x448_key, &params.ml_kem_key, plain)?;
 
             Ok(PkeskBytes::MlKem1024X448 {
                 ecdh_ciphertext,
@@ -698,7 +701,7 @@ impl crate::packet::PacketTrait for PublicSubkey {
 }
 
 impl PubKeyInner {
-    fn imprint<D: KnownDigest>(&self) -> Result<GenericArray<u8, D::OutputSize>> {
+    fn imprint<D: KnownDigest>(&self) -> Result<Array<u8, D::OutputSize>> {
         let mut hasher = D::new();
 
         use crate::ser::Serialize;
@@ -716,10 +719,10 @@ impl PubKeyInner {
                 hasher.update([0x99]);
 
                 // A one-octet version number (4).
-                let mut packet = vec![4, 0, 0, 0, 0];
+                let mut packet = vec![4];
 
                 // A four-octet number denoting the time that the key was created.
-                BigEndian::write_u32(&mut packet[1..5], self.created_at.as_secs());
+                packet.extend_from_slice(&self.created_at.as_secs().to_be_bytes());
 
                 // A one-octet number denoting the public-key algorithm of this key.
                 packet.push(self.algorithm.into());
@@ -805,13 +808,13 @@ impl KeyDetails for PubKeyInner {
                 PublicParams::RSA(params) => {
                     let n: Mpi = params.key.n().into();
                     let mut raw = [0u8; 8];
-                    if n.len() >= 8 {
-                        let offset = n.len() - 8;
-                        raw.copy_from_slice(&n.as_ref()[offset..]);
+                    if let Some(low) = n.as_ref().last_chunk::<8>() {
+                        raw = *low;
                     } else {
                         // unreasonably short modulus, left-pad with zeros
-                        let offset = 8 - n.len();
-                        raw[offset..].copy_from_slice(n.as_ref());
+                        for (dst, src) in raw.iter_mut().rev().zip(n.as_ref().iter().rev()) {
+                            *dst = *src;
+                        }
                     }
                     raw.into()
                 }
@@ -820,15 +823,14 @@ impl KeyDetails for PubKeyInner {
             KeyVersion::V4 => {
                 // Lower 64 bits
                 let f = self.fingerprint();
-                let offset = f.len() - 8;
-                let raw: [u8; 8] = f.as_bytes()[offset..].try_into().expect("fixed size");
+                let raw: [u8; 8] = f.as_bytes().last_chunk().copied().unwrap_or_default();
                 raw.into()
             }
             KeyVersion::V5 => unimplemented!("V5 keys"),
             KeyVersion::V6 => {
                 // High 64 bits
                 let f = self.fingerprint();
-                let raw: [u8; 8] = f.as_bytes()[0..8].try_into().expect("fixed size");
+                let raw: [u8; 8] = f.as_bytes().first_chunk().copied().unwrap_or_default();
                 raw.into()
             }
             KeyVersion::Other(v) => unimplemented!("Unsupported key version {}", v),
@@ -854,30 +856,35 @@ impl KeyDetails for PubKeyInner {
 
 impl VerifyingKey for PubKeyInner {
     fn verify(&self, hash: HashAlgorithm, hashed: &[u8], sig: &SignatureBytes) -> Result<()> {
-        match self.public_params {
-            PublicParams::RSA(ref params) => {
+        match &self.public_params {
+            PublicParams::RSA(params) => {
                 let sig: &[Mpi] = sig.try_into()?;
 
-                ensure_eq!(sig.len(), 1, "invalid signature");
-                crypto::rsa::verify(&params.key, hash, hashed, sig[0].as_ref())
+                let [sig] = sig else {
+                    bail!("invalid signature: expected 1 value, got {}", sig.len());
+                };
+                crypto::rsa::verify(&params.key, hash, hashed, sig.as_ref())
             }
-            PublicParams::EdDSALegacy(ref params) => {
+            PublicParams::EdDSALegacy(params) => {
                 match params {
-                    EddsaLegacyPublicParams::Ed25519 { ref key } => {
+                    EddsaLegacyPublicParams::Ed25519 { key } => {
                         let sig: &[Mpi] = sig.try_into()?;
 
-                        ensure_eq!(sig.len(), 2);
+                        let [r, s] = sig else {
+                            bail!("invalid signature: expected 2 values, got {}", sig.len());
+                        };
 
-                        let r = sig[0].as_ref();
-                        let s = sig[1].as_ref();
+                        let r = r.as_ref();
+                        let s = s.as_ref();
 
                         ensure!(r.len() < 33, "invalid R (len)");
                         ensure!(s.len() < 33, "invalid S (len)");
 
-                        let mut sig_bytes = vec![0u8; 64];
                         // add padding if the values were encoded short
-                        sig_bytes[(32 - r.len())..32].copy_from_slice(r);
-                        sig_bytes[32 + (32 - s.len())..].copy_from_slice(s);
+                        let mut sig_bytes = vec![0u8; 32 - r.len()];
+                        sig_bytes.extend_from_slice(r);
+                        sig_bytes.resize(64 - s.len(), 0);
+                        sig_bytes.extend_from_slice(s);
 
                         crypto::ed25519::verify(key, hash, hashed, &sig_bytes)
                     }
@@ -886,14 +893,14 @@ impl VerifyingKey for PubKeyInner {
                     }
                 }
             }
-            PublicParams::Ed25519(ref params) => {
+            PublicParams::Ed25519(params) => {
                 crypto::ed25519::verify(&params.key, hash, hashed, sig.try_into()?)
             }
-            PublicParams::Ed448(ref params) => {
+            PublicParams::Ed448(params) => {
                 crypto::ed448::verify(&params.key, hash, hashed, sig.try_into()?)
             }
             #[cfg(feature = "pqc")]
-            PublicParams::MlDsa65Ed25519(ref params) => crypto::ml_dsa65_ed25519::verify(
+            PublicParams::MlDsa65Ed25519(params) => crypto::ml_dsa65_ed25519::verify(
                 &params.ed25519,
                 &params.ml_dsa,
                 hash,
@@ -901,7 +908,7 @@ impl VerifyingKey for PubKeyInner {
                 sig.try_into()?,
             ),
             #[cfg(feature = "pqc")]
-            PublicParams::MlDsa87Ed448(ref params) => crypto::ml_dsa87_ed448::verify(
+            PublicParams::MlDsa87Ed448(params) => crypto::ml_dsa87_ed448::verify(
                 &params.ed448,
                 &params.ml_dsa,
                 hash,
@@ -909,15 +916,15 @@ impl VerifyingKey for PubKeyInner {
                 sig.try_into()?,
             ),
             #[cfg(feature = "pqc")]
-            PublicParams::SlhDsaShake128s(ref params) => {
+            PublicParams::SlhDsaShake128s(params) => {
                 crypto::slh_dsa_shake128s::verify(&params.key, hash, hashed, sig.try_into()?)
             }
             #[cfg(feature = "pqc")]
-            PublicParams::SlhDsaShake128f(ref params) => {
+            PublicParams::SlhDsaShake128f(params) => {
                 crypto::slh_dsa_shake128f::verify(&params.key, hash, hashed, sig.try_into()?)
             }
             #[cfg(feature = "pqc")]
-            PublicParams::SlhDsaShake256s(ref params) => {
+            PublicParams::SlhDsaShake256s(params) => {
                 crypto::slh_dsa_shake256s::verify(&params.key, hash, hashed, sig.try_into()?)
             }
             PublicParams::X25519 { .. } => {
@@ -926,7 +933,7 @@ impl VerifyingKey for PubKeyInner {
             PublicParams::X448 { .. } => {
                 bail!("X448 can not be used for verify operations");
             }
-            PublicParams::ECDSA(ref params) => {
+            PublicParams::ECDSA(params) => {
                 let sig: &[Mpi] = sig.try_into()?;
 
                 crypto::ecdsa::verify(params, hash, hashed, sig)
@@ -940,10 +947,10 @@ impl VerifyingKey for PubKeyInner {
                 bail!("ML KEM 1024 X448 can not be used for verify operations");
             }
             PublicParams::ECDH(
-                ref params @ EcdhPublicParams::Curve25519Legacy { .. }
-                | ref params @ EcdhPublicParams::P256 { .. }
-                | ref params @ EcdhPublicParams::P384 { .. }
-                | ref params @ EcdhPublicParams::P521 { .. },
+                params @ EcdhPublicParams::Curve25519Legacy { .. }
+                | params @ EcdhPublicParams::P256 { .. }
+                | params @ EcdhPublicParams::P384 { .. }
+                | params @ EcdhPublicParams::P521 { .. },
             ) => {
                 bail!("ECDH ({:?}) can not be used for verify operations", params,);
             }
@@ -954,7 +961,7 @@ impl VerifyingKey for PubKeyInner {
             ) => {
                 bail!("ECDH (unsupported: brainpool) can not be used for verify operations");
             }
-            PublicParams::ECDH(EcdhPublicParams::Unsupported { ref curve, .. }) => {
+            PublicParams::ECDH(EcdhPublicParams::Unsupported { curve, .. }) => {
                 bail!(
                     "ECDH (unsupported: {:?}) can not be used for verify operations",
                     curve,
@@ -963,11 +970,13 @@ impl VerifyingKey for PubKeyInner {
             PublicParams::Elgamal { .. } => {
                 unimplemented_err!("verify Elgamal");
             }
-            PublicParams::DSA(ref params) => {
+            PublicParams::DSA(params) => {
                 let sig: &[Mpi] = sig.try_into()?;
-                ensure_eq!(sig.len(), 2, "invalid signature");
+                let [r, s] = sig else {
+                    bail!("invalid signature: expected 2 values, got {}", sig.len());
+                };
 
-                crypto::dsa::verify(params, hashed, sig[0].clone().into(), sig[1].clone().into())
+                crypto::dsa::verify(params, hashed, r.clone().into(), s.clone().into())
             }
             PublicParams::Unknown { .. } => {
                 unimplemented_err!("PublicParams::Unknown can not be used for verify operations");
@@ -1007,7 +1016,7 @@ impl KeyDetails for PublicKey {
 }
 
 impl Imprint for PublicKey {
-    fn imprint<D: KnownDigest>(&self) -> Result<GenericArray<u8, D::OutputSize>> {
+    fn imprint<D: KnownDigest>(&self) -> Result<Array<u8, D::OutputSize>> {
         self.inner.imprint::<D>()
     }
 }
@@ -1049,7 +1058,7 @@ impl KeyDetails for PublicSubkey {
 }
 
 impl Imprint for PublicSubkey {
-    fn imprint<D: KnownDigest>(&self) -> Result<GenericArray<u8, D::OutputSize>> {
+    fn imprint<D: KnownDigest>(&self) -> Result<Array<u8, D::OutputSize>> {
         self.inner.imprint::<D>()
     }
 }

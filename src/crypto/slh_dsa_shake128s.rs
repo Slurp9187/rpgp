@@ -1,16 +1,13 @@
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use slh_dsa::Shake128s;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    crypto::{hash::HashAlgorithm, Signer},
-    errors::{ensure, ensure_eq, format_err, Result},
+    crypto::{Signer, hash::HashAlgorithm},
+    errors::{Result, ensure, ensure_eq, format_err},
     ser::Serialize,
     types::{SignatureBytes, SlhDsaShake128sPublicParams},
 };
-
-/// Size in bytes of each of the three seeds (FIPS 205's n).
-const N: usize = 16;
 
 /// Size in bytes of the serialized secret key.
 pub const KEY_LEN: usize = 64;
@@ -41,17 +38,8 @@ impl From<&SecretKey> for SlhDsaShake128sPublicParams {
 
 impl SecretKey {
     /// Generate an Ed448 `SecretKey`.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R) -> Self {
-        // slh-dsa 0.2 takes a rand_core 0.10 generator and this one is rand 0.8, so draw the
-        // three seeds in the order `SigningKey::new` does (sk_seed, sk_prf, pk_seed) and build
-        // the key from them (FIPS 205 slh_keygen_internal): a seeded generator gives the same key.
-        let mut seeds = Zeroizing::new([0u8; 3 * N]);
-        rng.fill_bytes(&mut seeds[..]);
-        let key = slh_dsa::SigningKey::<Shake128s>::slh_keygen_internal(
-            &seeds[..N],
-            &seeds[N..2 * N],
-            &seeds[2 * N..],
-        );
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
+        let key = slh_dsa::SigningKey::<Shake128s>::new(rng);
 
         SecretKey {
             bytes: Zeroizing::new(key.to_bytes().into()),
@@ -142,9 +130,9 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    use chacha20::ChaCha8Rng;
     use proptest::prelude::*;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
 
     use super::*;
 
@@ -169,7 +157,7 @@ mod tests {
     fn same_key_and_signature_as_slh_dsa_0_0_3() {
         use sha2::{Digest, Sha256};
 
-        let key = SecretKey::generate(ChaCha8Rng::seed_from_u64(7));
+        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
         let public = SlhDsaShake128sPublicParams::from(&key);
         let SignatureBytes::Native(sig) = key
             .sign(HashAlgorithm::Sha256, b"rpgp golden message")
