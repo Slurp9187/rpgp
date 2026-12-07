@@ -49,7 +49,7 @@ blowfish = { version = "0.10", features = ["zeroize"] }
 camellia = { version = "0.2", features = ["zeroize"] }
 cast5 = { version = "0.12", features = ["zeroize"] }
 cfb-mode = { version = "0.9", features = ["zeroize"] }
-cipher = { version = "0.5", features = ["zeroize"] }
+cipher = { version = "0.5.2", features = ["zeroize"] }
 const-oid = "0.10"
 crc = "3.2"
 crypto-bigint = { version = "0.7.11", default-features = false, features = ["alloc"] }
