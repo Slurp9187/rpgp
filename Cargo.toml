@@ -108,7 +108,7 @@ cmac = { version = "0.8.0", features = ["zeroize"] }
 
 # PQC
 ml-kem = { version = "0.3.4", features = ["zeroize", "hazmat"], optional = true }
-ml-dsa = { version = "0.1.1", features = ["zeroize"], optional = true }
+ml-dsa = { version = "0.1.1", features = ["getrandom", "zeroize"], optional = true }
 slh-dsa = { version = "0.2.0", features = ["zeroize"], optional = true }
 shake = { version = "0.1", features = ["zeroize"], optional = true }
 replace_with = "0.1.8"

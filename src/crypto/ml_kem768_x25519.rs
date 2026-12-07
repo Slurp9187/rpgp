@@ -9,7 +9,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     crypto::{Decryptor, aes_kw, public_key::PublicKeyAlgorithm},
-    errors::{Result, ensure},
+    errors::{Result, bail, ensure},
     ser::Serialize,
     types::MlKem768X25519PublicParams,
 };
@@ -137,7 +137,7 @@ impl Decryptor for SecretKey {
 
         // Compute (ecdhKeyShare) := ECDH-KEM.Decaps(ecdhCipherText, ecdhSecretKey, ecdhPublicKey)
         let ecdh_key_share =
-            x25519_kem_decaps(&data.ecdh_ciphertext, &self.x25519, data.ecdh_pub_key);
+            x25519_kem_decaps(&data.ecdh_ciphertext, &self.x25519, data.ecdh_pub_key)?;
 
         // Compute (mlkemKeyShare) := ML-KEM.Decaps(mlkemCipherText, mlkemSecretKey)
         let ml_kem_key_share = ml_kem_768_decaps(data.ml_kem_ciphertext, &self.ml_kem);
@@ -166,14 +166,18 @@ fn x25519_kem_decaps(
     ecdh_ciphertext: &[u8; 32],
     ecdh_secret_key: &x25519_dalek::StaticSecret,
     _ecdh_public_key: &x25519_dalek::PublicKey,
-) -> [u8; 32] {
+) -> Result<[u8; 32]> {
     // create montgomery point
     let their_public = x25519_dalek::PublicKey::from(*ecdh_ciphertext);
 
     // derive shared secret
     let shared_secret = ecdh_secret_key.diffie_hellman(&their_public);
+    // A low-order ciphertext point makes the X25519 half public (upstream #936).
+    if !shared_secret.was_contributory() {
+        bail!("All-zero x25519 shared secret");
+    }
 
-    shared_secret.to_bytes()
+    Ok(shared_secret.to_bytes())
 }
 
 fn ml_kem_768_decaps(
@@ -248,7 +252,7 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
     );
 
     // Compute (ecdhCipherText, ecdhKeyShare) := ECDH-KEM.Encaps(ecdhPublicKey)
-    let (ecdh_ciphertext, ecdh_key_share) = x25519_kem_encaps(rng, ecdh_public_key);
+    let (ecdh_ciphertext, ecdh_key_share) = x25519_kem_encaps(rng, ecdh_public_key)?;
     // Compute (mlkemCipherText, mlkemKeyShare) := ML-KEM.Encaps(mlkemPublicKey)
     let (ml_kem_ciphertext, ml_kem_key_share) = ml_kem_encaps(rng, ml_kem_public_key);
     // Compute KEK := multiKeyCombine(mlkemKeyShare, mlkemCipherText, mlkemPublicKey, ecdhKeyShare,
@@ -272,7 +276,7 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
 fn x25519_kem_encaps<R: CryptoRng + ?Sized>(
     rng: &mut R,
     public_key: &x25519_dalek::PublicKey,
-) -> ([u8; 32], [u8; 32]) {
+) -> Result<([u8; 32], [u8; 32])> {
     // Generate an ephemeral key pair {v, V} via V = X25519(v,U(P)) where v is a randomly generated octet string with a length of 32 octets
     let mut ephemeral_secret_key_bytes = Zeroizing::new([0u8; 32]);
     rng.fill_bytes(&mut *ephemeral_secret_key_bytes);
@@ -280,9 +284,13 @@ fn x25519_kem_encaps<R: CryptoRng + ?Sized>(
 
     // Compute the shared coordinate X = X25519(v, R) where R is the recipient's public key ecdhPublicKey
     let shared_secret = our_secret.diffie_hellman(public_key);
+    // A low-order recipient point makes the X25519 half public (upstream #936).
+    if !shared_secret.was_contributory() {
+        bail!("All-zero x25519 shared secret");
+    }
 
     let ephemeral_public = x25519_dalek::PublicKey::from(&our_secret);
-    (ephemeral_public.to_bytes(), shared_secret.to_bytes())
+    Ok((ephemeral_public.to_bytes(), shared_secret.to_bytes()))
 }
 
 fn ml_kem_encaps<R: CryptoRng + ?Sized>(
@@ -305,6 +313,31 @@ mod tests {
     use rand::{Rng, SeedableRng};
 
     use super::*;
+
+    #[test]
+    fn encaps_to_small_order_point_fails() {
+        let mut rng = ChaChaRng::seed_from_u64(0);
+        let small_order = x25519_dalek::PublicKey::from([0u8; 32]);
+        assert!(x25519_kem_encaps(&mut rng, &small_order).is_err());
+    }
+
+    #[test]
+    fn decaps_of_small_order_point_fails() {
+        let skey = SecretKey::generate(&mut ChaChaRng::seed_from_u64(0));
+        let public = x25519_dalek::PublicKey::from(&skey.x25519);
+        assert!(x25519_kem_decaps(&[0u8; 32], &skey.x25519, &public).is_err());
+    }
+
+    /// Sealing to a composite key whose X25519 half is a low-order point is refused, not sent
+    /// with only ML-KEM protecting it.
+    #[test]
+    fn encrypt_to_small_order_x25519_half_fails() {
+        let mut rng = ChaChaRng::seed_from_u64(0);
+        let skey = SecretKey::generate(&mut rng);
+        let public: MlKem768X25519PublicParams = (&skey).into();
+        let small_order = x25519_dalek::PublicKey::from([0u8; 32]);
+        assert!(encrypt(&mut rng, &small_order, &public.ml_kem_key, &[7u8; 32]).is_err());
+    }
 
     #[test]
     fn test_encrypt_decrypt() {
