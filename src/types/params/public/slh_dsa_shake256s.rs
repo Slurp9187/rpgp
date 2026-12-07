@@ -2,7 +2,11 @@ use std::io::{self, BufRead};
 
 use slh_dsa::Shake256s;
 
-use crate::{errors::Result, parsing_reader::BufReadParsing, ser::Serialize};
+use crate::{
+    errors::{format_err, Result},
+    parsing_reader::BufReadParsing,
+    ser::Serialize,
+};
 
 #[derive(derive_more::Debug, PartialEq, Clone)]
 pub struct SlhDsaShake256sPublicParams {
@@ -15,7 +19,8 @@ impl Eq for SlhDsaShake256sPublicParams {}
 impl SlhDsaShake256sPublicParams {
     pub fn try_from_reader<B: BufRead>(mut i: B) -> Result<Self> {
         let p = i.read_arr::<64>()?;
-        let key = slh_dsa::VerifyingKey::try_from(&p[..])?;
+        let key = slh_dsa::VerifyingKey::try_from(&p[..])
+            .map_err(|_| format_err!("invalid SLH-DSA public key"))?;
 
         Ok(Self { key })
     }
@@ -47,11 +52,9 @@ mod tests {
             fn from_seed(seed: u64) -> SlhDsaShake256sPublicParams {
                 let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
 
-                let key = slh_dsa::SigningKey::new(&mut rng);
+                let key = crate::crypto::slh_dsa_shake256s::SecretKey::generate(&mut rng);
 
-                SlhDsaShake256sPublicParams {
-                    key: key.as_ref().clone(),
-                }
+                SlhDsaShake256sPublicParams::from(&key)
             }
 
             (1..=u64::MAX).prop_map(from_seed).boxed()

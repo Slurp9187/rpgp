@@ -1,5 +1,4 @@
 use rand::{CryptoRng, Rng};
-use signature::{Signer as _, Verifier};
 use slh_dsa::Shake128s;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
@@ -10,13 +9,16 @@ use crate::{
     types::{SignatureBytes, SlhDsaShake128sPublicParams},
 };
 
+/// Size in bytes of each of the three seeds (FIPS 205's n).
+const N: usize = 16;
+
 /// Size in bytes of the serialized secret key.
 pub const KEY_LEN: usize = 64;
 
 /// Secret key for SLH DSA Shake128s
 ///
-/// Held as its serialized bytes, which wipe on drop: slh-dsa 0.0.3's `SigningKey` can't wipe
-/// itself, so one is rebuilt on the stack for each use.
+/// Held as its serialized bytes, which wipe on drop. A `SigningKey` is rebuilt for each use;
+/// it wipes itself too (slh-dsa's `zeroize` feature).
 #[derive(Clone, PartialEq, derive_more::Debug)]
 pub struct SecretKey {
     /// The serialized secret key.
@@ -40,7 +42,16 @@ impl From<&SecretKey> for SlhDsaShake128sPublicParams {
 impl SecretKey {
     /// Generate an Ed448 `SecretKey`.
     pub fn generate<R: Rng + CryptoRng>(mut rng: R) -> Self {
-        let key = slh_dsa::SigningKey::<Shake128s>::new(&mut rng);
+        // slh-dsa 0.2 takes a rand_core 0.10 generator and this one is rand 0.8, so draw the
+        // three seeds in the order `SigningKey::new` does (sk_seed, sk_prf, pk_seed) and build
+        // the key from them (FIPS 205 slh_keygen_internal): a seeded generator gives the same key.
+        let mut seeds = Zeroizing::new([0u8; 3 * N]);
+        rng.fill_bytes(&mut seeds[..]);
+        let key = slh_dsa::SigningKey::<Shake128s>::slh_keygen_internal(
+            &seeds[..N],
+            &seeds[N..2 * N],
+            &seeds[2 * N..],
+        );
 
         SecretKey {
             bytes: Zeroizing::new(key.to_bytes().into()),
@@ -80,7 +91,11 @@ impl Signer for SecretKey {
             "invalid hash algorithm"
         );
 
-        let sig = self.signing_key().sign(digest);
+        // Deterministic SLH-DSA (no added randomness, empty context), as with slh-dsa 0.0.3.
+        let sig = self
+            .signing_key()
+            .try_sign_with_context(digest, &[], None)
+            .map_err(|e| format_err!("SLH-DSA signing failed: {:?}", e))?;
         let bytes = sig.to_bytes();
 
         Ok(SignatureBytes::Native(bytes.to_vec().into()))
@@ -117,8 +132,10 @@ pub fn verify(
     );
     ensure_eq!(sig_bytes.len(), 7856, "invalid signature length");
 
-    let sig = slh_dsa::Signature::<Shake128s>::try_from(sig_bytes)?;
-    key.verify(hashed, &sig)?;
+    let sig = slh_dsa::Signature::<Shake128s>::try_from(sig_bytes)
+        .map_err(|_| format_err!("invalid SLH-DSA signature encoding"))?;
+    key.try_verify_with_context(hashed, &[], &sig)
+        .map_err(|_| format_err!("invalid SLH-DSA signature"))?;
 
     Ok(())
 }
@@ -143,5 +160,37 @@ mod tests {
                 })
                 .boxed()
         }
+    }
+
+    /// A key from a seeded generator, and its signature, are the bytes slh-dsa 0.0.3 made
+    /// (SHA-256 over secret key, public key and signature), so the move to slh-dsa 0.2 changed
+    /// neither key generation nor signing.
+    #[test]
+    fn same_key_and_signature_as_slh_dsa_0_0_3() {
+        use sha2::{Digest, Sha256};
+
+        let key = SecretKey::generate(ChaCha8Rng::seed_from_u64(7));
+        let public = SlhDsaShake128sPublicParams::from(&key);
+        let SignatureBytes::Native(sig) = key
+            .sign(HashAlgorithm::Sha256, b"rpgp golden message")
+            .unwrap()
+        else {
+            panic!("expected native signature bytes");
+        };
+        verify(
+            &public.key,
+            HashAlgorithm::Sha256,
+            b"rpgp golden message",
+            &sig,
+        )
+        .unwrap();
+        let mut h = Sha256::new();
+        h.update(key.to_bytes());
+        h.update(public.key.to_bytes());
+        h.update(&sig[..]);
+        assert_eq!(
+            hex::encode(h.finalize()),
+            "87c2822563494432bf2772bf184acaa43a693fc7defe34470f8a3147ada5954e"
+        );
     }
 }
