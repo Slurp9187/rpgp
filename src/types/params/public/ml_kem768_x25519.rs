@@ -3,7 +3,7 @@ use std::io::{self, BufRead};
 use ml_kem::{EncapsulationKey, KeyExport, MlKem768};
 
 use crate::{
-    errors::{format_err, Result},
+    errors::{Result, format_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
 };
@@ -53,7 +53,7 @@ impl Serialize for MlKem768X25519PublicParams {
 mod tests {
     use ml_kem::{DecapsulationKey, Seed};
     use proptest::prelude::*;
-    use rand::{RngCore, SeedableRng};
+    use rand::{Rng, SeedableRng};
 
     use super::*;
 
@@ -63,7 +63,7 @@ mod tests {
 
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             fn from_seed(seed: u64) -> MlKem768X25519PublicParams {
-                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
                 let mut secret_key_bytes = [0u8; 32];
                 rng.fill_bytes(&mut secret_key_bytes);
 

@@ -75,10 +75,9 @@ mod sealing {
     use std::sync::OnceLock;
 
     use aes_gcm::{
-        aead::{AeadInPlace, KeyInit},
         Aes256Gcm, Nonce,
+        aead::{AeadInOut, KeyInit},
     };
-    use rand::RngCore;
     use zeroize::Zeroizing;
 
     const NONCE_LEN: usize = 12;
@@ -89,13 +88,13 @@ mod sealing {
         static KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
         KEY.get_or_init(|| {
             let mut key = Zeroizing::new([0u8; 32]);
-            rand::rngs::OsRng.fill_bytes(&mut key[..]);
+            getrandom::fill(&mut key[..]).expect("the OS random number generator failed");
             key
         })
     }
 
     fn cipher() -> Aes256Gcm {
-        Aes256Gcm::new(process_key()[..].into())
+        Aes256Gcm::new_from_slice(&process_key()[..]).expect("a 32-byte key")
     }
 
     /// Ciphertext and tag, with the random nonce they were sealed under.
@@ -109,13 +108,13 @@ mod sealing {
     impl Sealed {
         pub(super) fn seal(plain: &[u8]) -> Self {
             let mut nonce = [0u8; NONCE_LEN];
-            rand::rngs::OsRng.fill_bytes(&mut nonce);
+            getrandom::fill(&mut nonce).expect("the OS random number generator failed");
             // Room for the tag up front, so the plaintext is never reallocated; it is
             // encrypted in place before anything else can happen to it.
             let mut data = Vec::with_capacity(plain.len() + TAG_LEN);
             data.extend_from_slice(plain);
             cipher()
-                .encrypt_in_place(Nonce::from_slice(&nonce), b"", &mut data)
+                .encrypt_in_place(&Nonce::from(nonce), b"", &mut data)
                 .expect("AES-GCM encryption of a small buffer does not fail");
             Self { nonce, data }
         }
@@ -128,7 +127,7 @@ mod sealing {
         pub(super) fn open(&self) -> Zeroizing<Vec<u8>> {
             let mut out = Zeroizing::new(self.data.clone());
             cipher()
-                .decrypt_in_place(Nonce::from_slice(&self.nonce), b"", &mut *out)
+                .decrypt_in_place(&Nonce::from(self.nonce), b"", &mut *out)
                 .expect("sealed in this process, under this process's key");
             out
         }

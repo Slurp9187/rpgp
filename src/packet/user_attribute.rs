@@ -3,13 +3,13 @@ use std::io::{self, BufRead};
 use byteorder::{LittleEndian, WriteBytesExt};
 use bytes::Bytes;
 use num_enum::{FromPrimitive, IntoPrimitive};
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 
 use crate::{
-    errors::{ensure, ensure_eq, Result},
+    errors::{Result, ensure, ensure_eq},
     packet::{
-        PacketHeader, PacketTrait, Signature, SignatureConfig, SignatureType, Subpacket,
-        SubpacketData, SubpacketLength, CERTIFICATION_SIGNATURE_TYPES,
+        CERTIFICATION_SIGNATURE_TYPES, PacketHeader, PacketTrait, Signature, SignatureConfig,
+        SignatureType, Subpacket, SubpacketData, SubpacketLength,
     },
     parsing_reader::BufReadParsing,
     ser::Serialize,
@@ -238,13 +238,13 @@ impl UserAttribute {
     /// Create a self-signature
     pub fn sign<R, P, K>(
         &self,
-        rng: R,
+        rng: &mut R,
         signer_sec_key: &P,
         signer_pub_key: &K,
         key_pw: &Password,
     ) -> Result<SignedUserAttribute>
     where
-        R: CryptoRng + Rng,
+        R: CryptoRng + ?Sized,
         P: SigningKey,
         K: KeyDetails + Serialize,
     {
@@ -262,14 +262,14 @@ impl UserAttribute {
     /// Create a third-party signature
     pub fn sign_third_party<R, P, K>(
         &self,
-        mut rng: R,
+        rng: &mut R,
         signer: &P,
         signer_pw: &Password,
         signee: &K,
         typ: SignatureType,
     ) -> Result<SignedUserAttribute>
     where
-        R: CryptoRng + Rng,
+        R: CryptoRng + ?Sized,
         P: SigningKey,
         K: KeyDetails + Serialize,
     {
@@ -283,7 +283,7 @@ impl UserAttribute {
             Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint()))?,
         ];
 
-        let mut config = SignatureConfig::from_key(&mut rng, signer, typ)?;
+        let mut config = SignatureConfig::from_key(rng, signer, typ)?;
 
         config.hashed_subpackets = hashed_subpackets;
         if signer.version() <= KeyVersion::V4 {
@@ -304,15 +304,11 @@ impl UserAttribute {
 
     fn packet_len(&self) -> usize {
         match self {
-            UserAttribute::Image {
-                ref data,
-                ref header,
-                ..
-            } => {
+            UserAttribute::Image { data, header, .. } => {
                 // typ + header + data
                 1 + header.write_len() + data.len()
             }
-            UserAttribute::Unknown { ref data, .. } => {
+            UserAttribute::Unknown { data, .. } => {
                 // typ + data length
                 1 + data.len()
             }
@@ -321,12 +317,8 @@ impl UserAttribute {
 
     fn subpacket_len(&self) -> &SubpacketLength {
         match self {
-            UserAttribute::Image {
-                ref subpacket_len, ..
-            } => subpacket_len,
-            UserAttribute::Unknown {
-                ref subpacket_len, ..
-            } => subpacket_len,
+            UserAttribute::Image { subpacket_len, .. } => subpacket_len,
+            UserAttribute::Unknown { subpacket_len, .. } => subpacket_len,
         }
     }
 }
@@ -335,9 +327,9 @@ impl Serialize for UserAttribute {
     fn to_writer<W: io::Write>(&self, writer: &mut W) -> Result<()> {
         match self {
             UserAttribute::Image {
-                ref data,
-                ref header,
-                ref subpacket_len,
+                data,
+                header,
+                subpacket_len,
                 ..
             } => {
                 subpacket_len.to_writer(writer)?;
@@ -349,9 +341,9 @@ impl Serialize for UserAttribute {
                 writer.write_all(data)?;
             }
             UserAttribute::Unknown {
-                ref data,
+                data,
                 typ,
-                ref subpacket_len,
+                subpacket_len,
                 ..
             } => {
                 subpacket_len.to_writer(writer)?;

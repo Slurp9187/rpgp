@@ -12,17 +12,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(feature = "pqc")]
 use crate::crypto::{
-    ml_dsa65_ed25519, ml_dsa87_ed448, ml_kem1024_x448, ml_kem768_x25519, slh_dsa_shake128f,
+    ml_dsa65_ed25519, ml_dsa87_ed448, ml_kem768_x25519, ml_kem1024_x448, slh_dsa_shake128f,
     slh_dsa_shake128s, slh_dsa_shake256s,
 };
 use crate::{
     composed::{PlainSessionKey, RawSessionKey},
     crypto::{
-        aead::AeadAlgorithm, checksum, dsa, ecc_curve::ECCCurve, ecdh, ecdsa, ed25519, ed448,
-        eddsa_legacy, elgamal, public_key::PublicKeyAlgorithm, rsa, sym::SymmetricKeyAlgorithm,
-        x25519, x448, Decryptor,
+        Decryptor, aead::AeadAlgorithm, checksum, dsa, ecc_curve::ECCCurve, ecdh, ecdsa, ed448,
+        ed25519, eddsa_legacy, elgamal, public_key::PublicKeyAlgorithm, rsa,
+        sym::SymmetricKeyAlgorithm, x448, x25519,
     },
-    errors::{bail, ensure, ensure_eq, unimplemented_err, unsupported_err, Result},
+    errors::{Result, bail, ensure, ensure_eq, unimplemented_err, unsupported_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
     types::{
@@ -434,13 +434,13 @@ impl PlainSecretParams {
         K: KeyDetails,
     {
         let decrypted_key = match (self, values) {
-            (PlainSecretParams::RSA(ref priv_key), PkeskBytes::Rsa { mpi }) => {
+            (PlainSecretParams::RSA(priv_key), PkeskBytes::Rsa { mpi }) => {
                 priv_key.decrypt(&mpi.to_owned())?
             }
             (PlainSecretParams::DSA(_), _) => bail!("DSA is only used for signing"),
             (PlainSecretParams::ECDSA(_), _) => bail!("ECDSA is only used for signing"),
             (
-                PlainSecretParams::ECDH(ref priv_key),
+                PlainSecretParams::ECDH(priv_key),
                 PkeskBytes::Ecdh {
                     public_point,
                     encrypted_session_key,
@@ -496,7 +496,7 @@ impl PlainSecretParams {
             }
 
             (
-                PlainSecretParams::X25519(ref priv_key),
+                PlainSecretParams::X25519(priv_key),
                 PkeskBytes::X25519 {
                     ephemeral,
                     session_key,
@@ -528,7 +528,7 @@ impl PlainSecretParams {
             }
             #[cfg(feature = "pqc")]
             (
-                PlainSecretParams::MlKem768X25519(ref priv_key),
+                PlainSecretParams::MlKem768X25519(priv_key),
                 PkeskBytes::MlKem768X25519 {
                     ecdh_ciphertext: ephemeral,
                     ml_kem_ciphertext,
@@ -563,7 +563,7 @@ impl PlainSecretParams {
             }
             #[cfg(feature = "pqc")]
             (
-                PlainSecretParams::MlKem1024X448(ref priv_key),
+                PlainSecretParams::MlKem1024X448(priv_key),
                 PkeskBytes::MlKem1024X448 {
                     ecdh_ciphertext: ephemeral,
                     ml_kem_ciphertext,
@@ -597,7 +597,7 @@ impl PlainSecretParams {
                 };
             }
             (
-                PlainSecretParams::X448(ref priv_key),
+                PlainSecretParams::X448(priv_key),
                 PkeskBytes::X448 {
                     ephemeral,
                     session_key,
@@ -605,7 +605,7 @@ impl PlainSecretParams {
                 },
             ) => {
                 // Recipient public key (56 bytes)
-                let PublicParams::X448(ref params) = recipient.public_params() else {
+                let PublicParams::X448(params) = recipient.public_params() else {
                     bail!(
                         "Unexpected recipient public_params {:?} for X448",
                         recipient.public_params()
@@ -637,7 +637,10 @@ impl PlainSecretParams {
 
         match typ {
             EskType::V3_4 => {
-                let sym_alg = SymmetricKeyAlgorithm::from(decrypted_key[0]);
+                let Some((&sym_alg, rest)) = decrypted_key.split_first() else {
+                    bail!("unexpected decrypted_key length (0) for V3/4 ESK");
+                };
+                let sym_alg = SymmetricKeyAlgorithm::from(sym_alg);
                 ensure!(
                     sym_alg != SymmetricKeyAlgorithm::Plaintext,
                     "session key algorithm cannot be plaintext"
@@ -654,30 +657,26 @@ impl PlainSecretParams {
                     sym_alg
                 );
 
-                let key: RawSessionKey = decrypted_key[1..=key_size].into();
-                let checksum = decrypted_key[key_size + 1..key_size + 3]
-                    .try_into()
-                    .expect("fixed size");
+                let Some((key, checksum)) = rest.split_last_chunk::<2>() else {
+                    bail!("decrypted_key is missing its checksum");
+                };
+                let key: RawSessionKey = key.into();
 
-                checksum::simple(checksum, key.as_ref())?;
+                checksum::simple(*checksum, key.as_ref())?;
 
                 Ok(PlainSessionKey::V3_4 { key, sym_alg })
             }
 
             EskType::V6 => {
-                let len = decrypted_key.len();
+                let Some((key, checksum)) = decrypted_key.split_last_chunk::<2>() else {
+                    bail!(
+                        "unexpected decrypted_key length ({}) for V6 ESK",
+                        decrypted_key.len()
+                    );
+                };
+                let key: RawSessionKey = key.into();
 
-                // ensure minimal length so that we don't panic in the slice splitting, below
-                ensure!(
-                    len >= 2,
-                    "unexpected decrypted_key length ({}) for V6 ESK",
-                    len,
-                );
-
-                let key: RawSessionKey = decrypted_key[0..len - 2].into();
-                let checksum = decrypted_key[len - 2..].try_into().expect("fixed size");
-
-                checksum::simple(checksum, key.as_ref())?;
+                checksum::simple(*checksum, key.as_ref())?;
 
                 Ok(PlainSessionKey::V6 { key })
             }

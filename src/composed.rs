@@ -35,10 +35,10 @@
 //!     errors::Result,
 //!     types::Password,
 //! };
-//! use rand::thread_rng;
+//! use rand::rng;
 //! use smallvec::smallvec;
 //!
-//! let mut rng = thread_rng();
+//! let mut rng = rng();
 //!
 //! // Configure the shape of an OpenPGP Transferable Secret Key that we want to generate
 //! let mut key_params = SecretKeyParamsBuilder::default();
@@ -50,11 +50,13 @@
 //!     .preferred_symmetric_algorithms(smallvec![SymmetricKeyAlgorithm::AES128,])
 //!     .preferred_hash_algorithms(smallvec![HashAlgorithm::Sha256,])
 //!     .preferred_compression_algorithms(smallvec![])
-//!     .subkeys(vec![SubkeyParamsBuilder::default()
-//!         .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
-//!         .can_encrypt(EncryptionCaps::All)
-//!         .build()
-//!         .expect("Must be able to create subkey")]);
+//!     .subkeys(vec![
+//!         SubkeyParamsBuilder::default()
+//!             .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+//!             .can_encrypt(EncryptionCaps::All)
+//!             .build()
+//!             .expect("Must be able to create subkey"),
+//!     ]);
 //! let secret_key_params = key_params
 //!     .build()
 //!     .expect("Must be able to create secret key params");

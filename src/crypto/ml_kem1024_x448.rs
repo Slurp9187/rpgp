@@ -1,15 +1,15 @@
 use std::cmp::PartialEq;
 
-use cx448::x448::{PublicKey, Secret};
 use log::debug;
-use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, MlKem1024, Seed, B32};
-use rand::{CryptoRng, Rng};
+use ml_kem::{B32, Decapsulate, DecapsulationKey, EncapsulationKey, MlKem1024, Seed};
+use rand::CryptoRng;
 use sha3::{Digest, Sha3_256};
+use x448::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    crypto::{aes_kw, public_key::PublicKeyAlgorithm, Decryptor},
-    errors::{ensure, Result},
+    crypto::{Decryptor, aes_kw, public_key::PublicKeyAlgorithm},
+    errors::{Result, ensure},
     ser::Serialize,
     types::MlKem1024X448PublicParams,
 };
@@ -23,7 +23,7 @@ pub const ML_KEM1024_KEY_LEN: usize = 64;
 #[derive(Clone, derive_more::Debug)]
 pub struct SecretKey {
     #[debug("..")]
-    x448: Secret,
+    x448: StaticSecret,
     #[debug("..")]
     ml_kem: Box<DecapsulationKey<MlKem1024>>,
     /// Seed `d` and `z`
@@ -31,13 +31,7 @@ pub struct SecretKey {
     ml_kem_seed: (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>),
 }
 
-/// cx448's `Secret` is `Copy` and has no `Drop`, so the X448 half is wiped here.
-impl Drop for SecretKey {
-    fn drop(&mut self) {
-        self.x448.zeroize();
-    }
-}
-
+// The X448 half (`StaticSecret`) and the seed halves (`Zeroizing`) wipe themselves on drop.
 impl ZeroizeOnDrop for SecretKey {}
 
 impl From<&SecretKey> for MlKem1024X448PublicParams {
@@ -73,8 +67,8 @@ impl Serialize for SecretKey {
 
 impl SecretKey {
     /// Generate a `SecretKey`.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R) -> Self {
-        let x448 = Secret::new(&mut rng);
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
+        let x448 = StaticSecret::random_from_rng(rng);
 
         let mut d = Zeroizing::new([0u8; 32]);
         let mut z = Zeroizing::new([0u8; 32]);
@@ -101,7 +95,7 @@ impl SecretKey {
 
         let ml_kem = decapsulation_key(&d, &z);
 
-        let x = Secret::from(x448);
+        let x = StaticSecret::from(x448);
 
         Ok(Self {
             x448: x,
@@ -168,13 +162,11 @@ impl Decryptor for SecretKey {
 /// <https://www.rfc-editor.org/info/rfc9980/#name-x448-kem>
 fn x448_kem_decaps(
     their_public: &PublicKey,
-    ecdh_secret_key: &Secret,
+    ecdh_secret_key: &StaticSecret,
     _ecdh_public_key: &PublicKey,
 ) -> [u8; 56] {
     // derive shared secret
-    let shared_secret = ecdh_secret_key
-        .as_diffie_hellman(their_public)
-        .expect("point checked before");
+    let shared_secret = ecdh_secret_key.diffie_hellman(their_public);
 
     *shared_secret.as_bytes()
 }
@@ -193,8 +185,9 @@ fn ml_kem_1024_decaps(
 /// wipe on drop, so the local copy is wiped here once the key is made.
 fn decapsulation_key(d: &[u8; 32], z: &[u8; 32]) -> DecapsulationKey<MlKem1024> {
     let mut seed = Seed::default();
-    seed[..32].copy_from_slice(d);
-    seed[32..].copy_from_slice(z);
+    let (seed_d, seed_z) = seed.split_at_mut(32);
+    seed_d.copy_from_slice(d);
+    seed_z.copy_from_slice(z);
     let key = DecapsulationKey::<MlKem1024>::from_seed(seed);
     seed.as_mut_slice().zeroize();
     key
@@ -235,8 +228,8 @@ fn multi_key_combine(
 /// - ecdh_ciphertext
 /// - ml_kem_ciphertext
 /// - encrypted data
-pub fn encrypt<R: CryptoRng + Rng>(
-    mut rng: R,
+pub fn encrypt<R: CryptoRng + ?Sized>(
+    rng: &mut R,
     ecdh_public_key: &PublicKey,
     ml_kem_public_key: &EncapsulationKey<MlKem1024>,
     plain: &[u8],
@@ -250,9 +243,9 @@ pub fn encrypt<R: CryptoRng + Rng>(
     );
 
     // Compute (ecdhCipherText, ecdhKeyShare) := ECDH-KEM.Encaps(ecdhPublicKey)
-    let (ecdh_ciphertext, ecdh_key_share) = x448_kem_encaps(&mut rng, ecdh_public_key);
+    let (ecdh_ciphertext, ecdh_key_share) = x448_kem_encaps(rng, ecdh_public_key);
     // Compute (mlkemCipherText, mlkemKeyShare) := ML-KEM.Encaps(mlkemPublicKey)
-    let (ml_kem_ciphertext, ml_kem_key_share) = ml_kem_encaps(&mut rng, ml_kem_public_key);
+    let (ml_kem_ciphertext, ml_kem_key_share) = ml_kem_encaps(rng, ml_kem_public_key);
     // Compute KEK := multiKeyCombine(mlkemKeyShare, mlkemCipherText, mlkemPublicKey, ecdhKeyShare,
     //                        ecdhCipherText, ecdhPublicKey, algId, 256)
 
@@ -271,26 +264,26 @@ pub fn encrypt<R: CryptoRng + Rng>(
 }
 
 /// <https://www.rfc-editor.org/info/rfc9980/#name-x448-kem>
-fn x448_kem_encaps<R: CryptoRng + Rng>(
-    mut rng: R,
+fn x448_kem_encaps<R: CryptoRng + ?Sized>(
+    rng: &mut R,
     public_key: &PublicKey,
 ) -> (PublicKey, [u8; 56]) {
     // Generate an ephemeral key pair {v, V} via V = X448(v,U(P)) where v is a randomly generated octet string with a length of 56 octets
-    let our_secret = Secret::new(&mut rng);
+    let our_secret = StaticSecret::random_from_rng(rng);
 
     // Compute the shared coordinate X = X448(v, R) where R is the recipient's public key ecdhPublicKey
-    let shared_secret = our_secret.as_diffie_hellman(public_key).expect("checked");
+    let shared_secret = our_secret.diffie_hellman(public_key);
 
     let ephemeral_public = PublicKey::from(&our_secret);
     (ephemeral_public, *shared_secret.as_bytes())
 }
 
-fn ml_kem_encaps<R: CryptoRng + Rng>(
-    mut rng: R,
+fn ml_kem_encaps<R: CryptoRng + ?Sized>(
+    rng: &mut R,
     public_key: &EncapsulationKey<MlKem1024>,
 ) -> (Box<[u8; 1568]>, [u8; 32]) {
     // FIPS 203 ML-KEM.Encaps: 32 fresh random bytes, then the deterministic
-    // encapsulation (ml-kem 0.3 takes its RNG from rand_core 0.10).
+    // encapsulation, so the message `m` can be wiped here.
     let mut m = B32::default();
     rng.fill_bytes(m.as_mut_slice());
     let (ciphertext, share) = public_key.encapsulate_deterministic(&m);
@@ -300,9 +293,9 @@ fn ml_kem_encaps<R: CryptoRng + Rng>(
 
 #[cfg(test)]
 mod tests {
+    use chacha20::{ChaCha8Rng, ChaCha20Rng as ChaChaRng};
     use proptest::prelude::*;
-    use rand::{RngCore, SeedableRng};
-    use rand_chacha::{ChaCha8Rng, ChaChaRng};
+    use rand::{Rng, SeedableRng};
 
     use super::*;
 

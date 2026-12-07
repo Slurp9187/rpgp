@@ -4,7 +4,7 @@ use zeroize::ZeroizeOnDrop;
 
 use crate::{
     crypto::{aead::AeadAlgorithm, public_key::PublicKeyAlgorithm, sym::SymmetricKeyAlgorithm},
-    errors::{bail, InvalidInputSnafu, Result},
+    errors::{InvalidInputSnafu, Result, bail},
     parsing_reader::BufReadParsing,
     sealed::SecretBytes,
     types::*,
@@ -229,17 +229,21 @@ fn parse_secret_fields<B: BufRead>(
             let s2k = StringToKey::try_from_reader(&mut i)?;
 
             // if we got a length field (in v6), check that it contained a consistent value
-            if let Some(len) = len {
-                if s2k.len()? != len {
-                    bail!(
-                        "String2Key length {} doesn't match for s2k type {:?}",
-                        len,
-                        s2k
-                    );
-                }
+            if let Some(len) = len
+                && s2k.len()? != len
+            {
+                bail!(
+                    "String2Key length {} doesn't match for s2k type {:?}",
+                    len,
+                    s2k
+                );
             }
 
-            let nonce = i.take_bytes(aead_mode.nonce_size())?.freeze();
+            let Some(nonce_size) = aead_mode.nonce_size() else {
+                bail!("Unsupported AEAD mode {:?}", aead_mode);
+            };
+
+            let nonce = i.take_bytes(nonce_size)?.freeze();
 
             S2kParams::Aead {
                 sym_alg,
@@ -263,14 +267,14 @@ fn parse_secret_fields<B: BufRead>(
             let s2k = StringToKey::try_from_reader(&mut i)?;
 
             // if we got a length field (in v6), check that it contained a consistent value
-            if let Some(len) = len {
-                if s2k.len()? != len {
-                    bail!(
-                        "String2Key length {} doesn't match for s2k type {:?}",
-                        len,
-                        s2k
-                    );
-                }
+            if let Some(len) = len
+                && s2k.len()? != len
+            {
+                bail!(
+                    "String2Key length {} doesn't match for s2k type {:?}",
+                    len,
+                    s2k
+                );
             }
 
             let iv = i.take_bytes(sym_alg.block_size())?.freeze();
@@ -281,7 +285,7 @@ fn parse_secret_fields<B: BufRead>(
             let s2k = StringToKey::try_from_reader(&mut i)?;
             let iv = i.take_bytes(sym_alg.block_size())?.freeze();
 
-            S2kParams::Cfb { sym_alg, s2k, iv }
+            S2kParams::MalleableCfb { sym_alg, s2k, iv }
         }
     };
 
@@ -299,8 +303,8 @@ fn parse_secret_fields<B: BufRead>(
 
 #[cfg(test)]
 mod held_secret_tests {
+    use chacha20::ChaCha8Rng;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
 
     use super::*;
     use crate::{

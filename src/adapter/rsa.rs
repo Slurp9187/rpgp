@@ -1,12 +1,9 @@
 use std::marker::PhantomData;
 
-use digest::{typenum::Unsigned, OutputSizeUser};
-use rsa::{
-    pkcs1v15::{self, Signature},
-    RsaPublicKey,
-};
+use digest::{OutputSizeUser, typenum::Unsigned};
+use rsa::pkcs1v15::{self, Signature};
 use sha2::Digest;
-use signature::{hazmat::PrehashSigner, Keypair, SignatureEncoding};
+use signature::{Keypair, SignatureEncoding, hazmat::PrehashSigner};
 
 use crate::{
     adapter::PublicKey as HPublicKey,
@@ -14,7 +11,7 @@ use crate::{
         hash::{HashAlgorithm, KnownDigest},
         public_key::PublicKeyAlgorithm,
     },
-    errors::{bail, Result},
+    errors::{Result, bail},
     packet::{PubKeyInner, PublicKey},
     types::{
         Fingerprint, KeyDetails, KeyId, KeyVersion, Mpi, Password, PublicParams, RsaPublicParams,
@@ -22,7 +19,7 @@ use crate::{
     },
 };
 
-impl HPublicKey for RsaPublicKey {
+impl HPublicKey for rsa::PublicKey {
     const PGP_ALGORITHM: PublicKeyAlgorithm = PublicKeyAlgorithm::RSA;
 
     fn pgp_parameters(&self) -> PublicParams {
@@ -49,7 +46,7 @@ where
     pub fn new(inner: T, version: KeyVersion, created_at: Timestamp) -> Result<Self> {
         let public_key = PubKeyInner::new(
             version,
-            RsaPublicKey::PGP_ALGORITHM,
+            rsa::PublicKey::PGP_ALGORITHM,
             created_at,
             None,
             inner.verifying_key().as_ref().pgp_parameters(),

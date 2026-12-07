@@ -1,10 +1,9 @@
 use std::io::{self, BufRead};
 
-use cx448::x448;
 use ml_kem::{EncapsulationKey, KeyExport, MlKem1024};
 
 use crate::{
-    errors::{format_err, Result},
+    errors::{Result, format_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
 };
@@ -55,7 +54,7 @@ impl Serialize for MlKem1024X448PublicParams {
 mod tests {
     use ml_kem::{DecapsulationKey, Seed};
     use proptest::prelude::*;
-    use rand::{RngCore, SeedableRng};
+    use rand::{Rng, SeedableRng};
 
     use super::*;
 
@@ -65,9 +64,9 @@ mod tests {
 
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             fn from_seed(seed: u64) -> MlKem1024X448PublicParams {
-                let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
 
-                let x = x448::Secret::new(&mut rng);
+                let x = x448::StaticSecret::random_from_rng(&mut rng);
                 let mut seed = Seed::default();
                 rng.fill_bytes(&mut seed);
                 let ml = DecapsulationKey::<MlKem1024>::from_seed(seed)

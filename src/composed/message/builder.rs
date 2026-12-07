@@ -5,21 +5,20 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use crc24::Crc24Hasher;
-use generic_array::typenum::U64;
+use cipher::typenum::U64;
 use log::debug;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 
 use super::{ArmorOptions, RawSessionKey};
 use crate::{
-    armor,
+    armor::{self, Crc24Hasher},
     composed::Esk,
     crypto::{
         aead::{AeadAlgorithm, ChunkSize},
         hash::HashAlgorithm,
         sym::SymmetricKeyAlgorithm,
     },
-    errors::{bail, ensure, ensure_eq, Result},
+    errors::{Result, bail, ensure, ensure_eq},
     line_writer::{LineBreak, LineWriter},
     packet::{
         CompressedDataGenerator, DataMode, LiteralDataGenerator, LiteralDataHeader,
@@ -29,10 +28,10 @@ use crate::{
     },
     ser::Serialize,
     types::{
-        CompressionAlgorithm, EncryptionKey, Fingerprint, KeyId, KeyVersion, PacketHeaderVersion,
+        CompressionAlgorithm, EncryptionKey, Fingerprint, KeyVersion, PacketHeaderVersion,
         PacketLength, Password, SigningKey, StringToKey, Tag, Timestamp,
     },
-    util::{fill_buffer, TeeWriter},
+    util::{TeeWriter, fill_buffer},
 };
 
 pub type DummyReader = std::io::Cursor<Vec<u8>>;
@@ -110,14 +109,14 @@ pub struct EncryptionSeipdV2 {
 pub trait Encryption: PartialEq {
     fn encrypt<R, READ, W>(
         self,
-        rng: R,
+        rng: &mut R,
         generator: READ,
         partial_chunk_size: u32,
         len: Option<u32>,
         out: W,
     ) -> Result<()>
     where
-        R: Rng + CryptoRng,
+        R: CryptoRng + ?Sized,
         READ: std::io::Read,
         W: std::io::Write;
 
@@ -252,12 +251,12 @@ impl Builder<'_, DummyReader> {
 }
 
 fn prepare<R>(
-    mut rng: R,
+    rng: &mut R,
     typ: SignatureType,
     keys: &[SigningConfig<'_>],
 ) -> Result<Vec<(crate::packet::SignatureConfig, OnePassSignature)>>
 where
-    R: Rng + CryptoRng,
+    R: CryptoRng + ?Sized,
 {
     let mut out = Vec::new();
 
@@ -272,9 +271,7 @@ where
         // prepare signing
         let mut sig_config = match config.key.version() {
             KeyVersion::V4 => crate::packet::SignatureConfig::v4(typ, algorithm, hash_alg),
-            KeyVersion::V6 => {
-                crate::packet::SignatureConfig::v6(&mut rng, typ, algorithm, hash_alg)?
-            }
+            KeyVersion::V6 => crate::packet::SignatureConfig::v6(rng, typ, algorithm, hash_alg)?,
             v => bail!("unsupported key version {:?}", v),
         };
 
@@ -314,13 +311,13 @@ impl<'a, R: Read> Builder<'a, R, NoEncryption> {
     /// Encrypt this message using Seipd V1.
     pub fn seipd_v1<RAND>(
         self,
-        mut rng: RAND,
+        rng: &mut RAND,
         sym_alg: SymmetricKeyAlgorithm,
     ) -> Builder<'a, R, EncryptionSeipdV1>
     where
-        RAND: CryptoRng + Rng,
+        RAND: CryptoRng + ?Sized,
     {
-        let session_key = sym_alg.new_session_key(&mut rng);
+        let session_key = sym_alg.new_session_key(rng);
         Builder {
             source: self.source,
             compression: self.compression,
@@ -342,15 +339,15 @@ impl<'a, R: Read> Builder<'a, R, NoEncryption> {
     /// Encrypt this message using Seipd V2.
     pub fn seipd_v2<RAND>(
         self,
-        mut rng: RAND,
+        rng: &mut RAND,
         sym_alg: SymmetricKeyAlgorithm,
         aead: AeadAlgorithm,
         chunk_size: ChunkSize,
     ) -> Builder<'a, R, EncryptionSeipdV2>
     where
-        RAND: CryptoRng + Rng,
+        RAND: CryptoRng + ?Sized,
     {
-        let session_key = sym_alg.new_session_key(&mut rng);
+        let session_key = sym_alg.new_session_key(rng);
 
         let mut salt = [0u8; 32];
         rng.fill_bytes(&mut salt);
@@ -427,7 +424,7 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV1> {
     ///
     /// let message = "Hello, world!";
     ///
-    /// let mut rng = rand::thread_rng();
+    /// let mut rng = rand::rng();
     /// let mut builder = MessageBuilder::from_bytes("", message.as_bytes())
     ///    .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
     ///
@@ -439,17 +436,19 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV1> {
     /// [PK ESK]: https://www.rfc-editor.org/rfc/rfc9580#name-public-key-encrypted-sessio
     /// # References
     /// [RFC 9580 &sect; 5.1 - Public Key Encrypted Session Key Packet](https://www.rfc-editor.org/rfc/rfc9580#section-5.1)
-    pub fn encrypt_to_key<RAND, E>(&mut self, mut rng: RAND, enc: &E) -> Result<&mut Self>
+    pub fn encrypt_to_key<RAND, E>(&mut self, rng: &mut RAND, enc: &E) -> Result<&mut Self>
     where
-        RAND: CryptoRng + Rng,
+        RAND: CryptoRng + ?Sized,
         E: EncryptionKey,
     {
         // Encrypt (asym) the session key using the provided public key.
+        let anonymous = false;
         let pkes = PublicKeyEncryptedSessionKey::from_session_key_v3(
-            &mut rng,
+            rng,
             &self.encryption.session_key,
             self.encryption.sym_alg,
             enc,
+            anonymous,
         )?;
         self.encryption.pub_esks.push(pkes);
         Ok(self)
@@ -458,22 +457,24 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV1> {
     /// Encrypt to a public key, but leave the recipient field unset
     ///
     /// See [encrypt_to_key][Self::encrypt_to_key] for more information
-    pub fn encrypt_to_key_anonymous<RAND, E>(&mut self, mut rng: RAND, enc: &E) -> Result<&mut Self>
+    pub fn encrypt_to_key_anonymous<RAND, E>(
+        &mut self,
+        rng: &mut RAND,
+        enc: &E,
+    ) -> Result<&mut Self>
     where
-        RAND: CryptoRng + Rng,
+        RAND: CryptoRng + ?Sized,
         E: EncryptionKey,
     {
         // Encrypt (asym) the session key using the provided public key.
-        let mut pkes = PublicKeyEncryptedSessionKey::from_session_key_v3(
-            &mut rng,
+        let anonymous = true;
+        let pkes = PublicKeyEncryptedSessionKey::from_session_key_v3(
+            rng,
             &self.encryption.session_key,
             self.encryption.sym_alg,
             enc,
+            anonymous,
         )?;
-        // Blank out the recipient id
-        if let PublicKeyEncryptedSessionKey::V3 { id, .. } = &mut pkes {
-            *id = KeyId::WILDCARD;
-        }
 
         self.encryption.pub_esks.push(pkes);
         Ok(self)
@@ -493,7 +494,7 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV1> {
     /// let message = "Hello, world!";
     /// let password = "password";
     ///
-    /// let mut rng = rand::thread_rng();
+    /// let mut rng = rand::rng();
     /// let mut msg = MessageBuilder::from_bytes("", message.as_bytes())
     ///     .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
     ///
@@ -588,7 +589,7 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV2> {
     ///
     /// let message = "Hello, world!";
     ///
-    /// let mut rng = rand::thread_rng();
+    /// let mut rng = rand::rng();
     /// let mut builder = MessageBuilder::from_bytes("", message.as_bytes()).seipd_v2(
     ///     &mut rng,
     ///     SymmetricKeyAlgorithm::AES256,
@@ -604,16 +605,18 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV2> {
     /// [PK ESK]: https://www.rfc-editor.org/rfc/rfc9580#name-public-key-encrypted-sessio
     /// # References
     /// [RFC 9580 &sect; 5.1 - Public Key Encrypted Session Key Packet](https://www.rfc-editor.org/rfc/rfc9580#section-5.1)
-    pub fn encrypt_to_key<RAND, E>(&mut self, mut rng: RAND, enc: &E) -> Result<&mut Self>
+    pub fn encrypt_to_key<RAND, E>(&mut self, rng: &mut RAND, enc: &E) -> Result<&mut Self>
     where
-        RAND: CryptoRng + Rng,
+        RAND: CryptoRng + ?Sized,
         E: EncryptionKey,
     {
         // Encrypt (asym) the session key using the provided public key.
+        let anonymous = false;
         let pkes = PublicKeyEncryptedSessionKey::from_session_key_v6(
-            &mut rng,
+            rng,
             &self.encryption.session_key,
             enc,
+            anonymous,
         )?;
         self.encryption.pub_esks.push(pkes);
         Ok(self)
@@ -622,21 +625,23 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV2> {
     /// Encrypt to a public key, but leave the recipient field unset
     ///
     /// See [encrypt_to_key][Self::encrypt_to_key] for more information
-    pub fn encrypt_to_key_anonymous<RAND, E>(&mut self, mut rng: RAND, enc: &E) -> Result<&mut Self>
+    pub fn encrypt_to_key_anonymous<RAND, E>(
+        &mut self,
+        rng: &mut RAND,
+        enc: &E,
+    ) -> Result<&mut Self>
     where
-        RAND: CryptoRng + Rng,
+        RAND: CryptoRng + ?Sized,
         E: EncryptionKey,
     {
         // Encrypt (asym) the session key using the provided public key.
-        let mut pkes = PublicKeyEncryptedSessionKey::from_session_key_v6(
-            &mut rng,
+        let anonymous = true;
+        let pkes = PublicKeyEncryptedSessionKey::from_session_key_v6(
+            rng,
             &self.encryption.session_key,
             enc,
+            anonymous,
         )?;
-        // Blank out the recipient id
-        if let PublicKeyEncryptedSessionKey::V6 { fingerprint, .. } = &mut pkes {
-            *fingerprint = None;
-        }
 
         self.encryption.pub_esks.push(pkes);
         Ok(self)
@@ -659,7 +664,7 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV2> {
     /// let message = "Hello, world!";
     /// let password = "password";
     ///
-    /// let mut rng = rand::thread_rng();
+    /// let mut rng = rand::rng();
     /// let mut msg = MessageBuilder::from_bytes("", message.as_bytes()).seipd_v2(
     ///     &mut rng,
     ///     SymmetricKeyAlgorithm::AES256,
@@ -682,16 +687,16 @@ impl<R: Read> Builder<'_, R, EncryptionSeipdV2> {
     /// - [ArmorOptions]
     pub fn encrypt_with_password<RAND>(
         &mut self,
-        mut rng: RAND,
+        rng: &mut RAND,
         s2k: StringToKey,
         msg_pw: &Password,
     ) -> Result<&mut Self>
     where
-        RAND: Rng + CryptoRng,
+        RAND: CryptoRng + ?Sized,
     {
         // Encrypt (sym) the session key using the provided password.
         let esk = SymKeyEncryptedSessionKey::encrypt_v6(
-            &mut rng,
+            rng,
             msg_pw,
             &self.encryption.session_key,
             s2k,
@@ -819,9 +824,9 @@ impl<'a, R: Read, E: Encryption> Builder<'a, R, E> {
     }
 
     /// Write the data out to a writer.
-    pub fn to_writer<RAND, W>(self, rng: RAND, out: W) -> Result<()>
+    pub fn to_writer<RAND, W>(self, rng: &mut RAND, out: W) -> Result<()>
     where
-        RAND: Rng + CryptoRng,
+        RAND: CryptoRng + ?Sized,
         W: std::io::Write,
     {
         let sign_typ = self.sign_typ;
@@ -899,12 +904,12 @@ impl<'a, R: Read, E: Encryption> Builder<'a, R, E> {
     /// Write the data not as binary, but ascii armor encoded.
     pub fn to_armored_writer<RAND, W>(
         self,
-        rng: RAND,
+        rng: &mut RAND,
         opts: ArmorOptions<'_>,
         mut out: W,
     ) -> Result<()>
     where
-        RAND: Rng + CryptoRng,
+        RAND: CryptoRng + ?Sized,
         W: std::io::Write,
     {
         let typ = armor::BlockType::Message;
@@ -935,9 +940,9 @@ impl<'a, R: Read, E: Encryption> Builder<'a, R, E> {
     }
 
     /// Write the data out directly to a file.
-    pub fn to_file<RAND, P>(self, rng: RAND, out_path: P) -> Result<()>
+    pub fn to_file<RAND, P>(self, rng: &mut RAND, out_path: P) -> Result<()>
     where
-        RAND: Rng + CryptoRng,
+        RAND: CryptoRng + ?Sized,
         P: AsRef<Path>,
     {
         let out_path: &Path = out_path.as_ref();
@@ -962,12 +967,12 @@ impl<'a, R: Read, E: Encryption> Builder<'a, R, E> {
     /// Write the data out directly to a file.
     pub fn to_armored_file<RAND, P>(
         self,
-        rng: RAND,
+        rng: &mut RAND,
         out_path: P,
         opts: ArmorOptions<'_>,
     ) -> Result<()>
     where
-        RAND: Rng + CryptoRng,
+        RAND: CryptoRng + ?Sized,
         P: AsRef<Path>,
     {
         let out_path: &Path = out_path.as_ref();
@@ -990,9 +995,9 @@ impl<'a, R: Read, E: Encryption> Builder<'a, R, E> {
     }
 
     /// Write the data out directly to a `Vec<u8>`.
-    pub fn to_vec<RAND>(self, rng: RAND) -> Result<Vec<u8>>
+    pub fn to_vec<RAND>(self, rng: &mut RAND) -> Result<Vec<u8>>
     where
-        RAND: Rng + CryptoRng,
+        RAND: CryptoRng + ?Sized,
     {
         let mut out = Vec::new();
         self.to_writer(rng, &mut out)?;
@@ -1000,9 +1005,9 @@ impl<'a, R: Read, E: Encryption> Builder<'a, R, E> {
     }
 
     /// Write the data as ascii armored data, directly to a `String`.
-    pub fn to_armored_string<RAND>(self, rng: RAND, opts: ArmorOptions<'_>) -> Result<String>
+    pub fn to_armored_string<RAND>(self, rng: &mut RAND, opts: ArmorOptions<'_>) -> Result<String>
     where
-        RAND: Rng + CryptoRng,
+        RAND: CryptoRng + ?Sized,
     {
         let mut out = Vec::new();
         self.to_armored_writer(rng, opts, &mut out)?;
@@ -1013,7 +1018,7 @@ impl<'a, R: Read, E: Encryption> Builder<'a, R, E> {
 
 #[allow(clippy::too_many_arguments)]
 fn to_writer_inner<RAND, R, W, E>(
-    mut rng: RAND,
+    rng: &mut RAND,
     _name: Bytes,
     source: R,
     source_len: Option<u32>,
@@ -1026,7 +1031,7 @@ fn to_writer_inner<RAND, R, W, E>(
     out: W,
 ) -> Result<()>
 where
-    RAND: Rng + CryptoRng,
+    RAND: CryptoRng + ?Sized,
     R: std::io::Read,
     W: std::io::Write,
     E: Encryption,
@@ -1035,7 +1040,7 @@ where
     let literal_data_header = LiteralDataHeader::new(data_mode);
 
     let sign_generator = SignGenerator::new(
-        &mut rng,
+        rng,
         sign_typ,
         literal_data_header,
         partial_chunk_size,
@@ -1050,11 +1055,11 @@ where
             let generator =
                 CompressedDataGenerator::new(compression, sign_generator, len, partial_chunk_size)?;
 
-            encryption.encrypt(&mut rng, generator, partial_chunk_size, None, out)?;
+            encryption.encrypt(rng, generator, partial_chunk_size, None, out)?;
         }
         None => {
             let len = sign_generator.len();
-            encryption.encrypt(&mut rng, sign_generator, partial_chunk_size, len, out)?;
+            encryption.encrypt(rng, sign_generator, partial_chunk_size, len, out)?;
         }
     }
     Ok(())
@@ -1063,14 +1068,14 @@ where
 impl Encryption for NoEncryption {
     fn encrypt<R, READ, W>(
         self,
-        _rng: R,
+        _rng: &mut R,
         mut generator: READ,
         _partial_chunk_size: u32,
         _len: Option<u32>,
         mut out: W,
     ) -> Result<()>
     where
-        R: Rng + CryptoRng,
+        R: CryptoRng + ?Sized,
         READ: std::io::Read,
         W: std::io::Write,
     {
@@ -1086,14 +1091,14 @@ impl Encryption for NoEncryption {
 impl Encryption for EncryptionSeipdV1 {
     fn encrypt<R, READ, W>(
         self,
-        rng: R,
+        rng: &mut R,
         generator: READ,
         partial_chunk_size: u32,
         len: Option<u32>,
         mut out: W,
     ) -> Result<()>
     where
-        R: Rng + CryptoRng,
+        R: CryptoRng + ?Sized,
         READ: std::io::Read,
         W: std::io::Write,
     {
@@ -1136,14 +1141,14 @@ impl Encryption for EncryptionSeipdV1 {
 impl Encryption for EncryptionSeipdV2 {
     fn encrypt<R, READ, W>(
         self,
-        _rng: R,
+        _rng: &mut R,
         generator: READ,
         partial_chunk_size: u32,
         len: Option<u32>,
         mut out: W,
     ) -> Result<()>
     where
-        R: Rng + CryptoRng,
+        R: CryptoRng + ?Sized,
         READ: std::io::Read,
         W: std::io::Write,
     {
@@ -1229,30 +1234,27 @@ fn encrypt_write<R: std::io::Read, W: std::io::Write>(
             let mut is_first = true;
 
             loop {
-                let (length, mut buf) = if is_first {
+                let (length, read) = if is_first {
                     let read = fill_buffer(&mut encrypted, &mut buffer, Some(first_chunk_size))?;
                     if read < first_chunk_size {
                         // finished reading, all data fits into a single chunk
                         let size = (read + config_len).try_into()?;
                         debug!("single chunk of size {size}");
-                        (PacketLength::Fixed(size), &buffer[..read])
+                        (PacketLength::Fixed(size), read)
                     } else {
-                        (
-                            PacketLength::Partial(partial_chunk_size.try_into()?),
-                            &buffer[..read],
-                        )
+                        (PacketLength::Partial(partial_chunk_size.try_into()?), read)
                     }
                 } else {
                     let read = fill_buffer(&mut encrypted, &mut buffer, Some(partial_chunk_size))?;
                     if read < partial_chunk_size {
                         // last chunk
-                        (PacketLength::Fixed(read.try_into()?), &buffer[..read])
+                        (PacketLength::Fixed(read.try_into()?), read)
                     } else {
-                        (
-                            PacketLength::Partial(partial_chunk_size.try_into()?),
-                            &buffer[..read],
-                        )
+                        (PacketLength::Partial(partial_chunk_size.try_into()?), read)
                     }
+                };
+                let Some(mut buf) = buffer.get(..read) else {
+                    bail!("read more than the buffer holds");
                 };
 
                 if is_first {
@@ -1342,7 +1344,10 @@ impl<R: std::io::Read> std::io::Read for SignatureHashers<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let read = self.source.read(buf)?;
 
-        self.update_hashers(&buf[..read]);
+        let data = buf
+            .get(..read)
+            .ok_or_else(|| std::io::Error::other("read more than the buffer holds"))?;
+        self.update_hashers(data);
 
         Ok(read)
     }
@@ -1350,7 +1355,7 @@ impl<R: std::io::Read> std::io::Read for SignatureHashers<R> {
 
 impl<'a, R: std::io::Read> SignGenerator<'a, R> {
     fn new<RAND>(
-        mut rng: RAND,
+        rng: &mut RAND,
         typ: SignatureType,
         literal_data_header: LiteralDataHeader,
         chunk_size: u32,
@@ -1359,9 +1364,9 @@ impl<'a, R: std::io::Read> SignGenerator<'a, R> {
         source_len: Option<u32>,
     ) -> Result<Self>
     where
-        RAND: CryptoRng + Rng,
+        RAND: CryptoRng + ?Sized,
     {
-        let prep = prepare(&mut rng, typ, &signers)?;
+        let prep = prepare(rng, typ, &signers)?;
         let mut configs = VecDeque::with_capacity(prep.len());
         let mut sign_hashers = VecDeque::with_capacity(prep.len());
         let mut ops = VecDeque::with_capacity(prep.len());
@@ -1443,8 +1448,7 @@ impl<R: std::io::Read> std::io::Read for SignGenerator<'_, R> {
                         }
                     }
 
-                    let to_write = buf.len().min(buffer.remaining());
-                    buffer.copy_to_slice(&mut buf[..to_write]);
+                    let to_write = (&mut buffer).reader().read(buf)?;
 
                     self.state = State::Ops {
                         ops,
@@ -1510,8 +1514,7 @@ impl<R: std::io::Read> std::io::Read for SignGenerator<'_, R> {
                         }
                     }
 
-                    let to_write = buf.len().min(buffer.remaining());
-                    buffer.copy_to_slice(&mut buf[..to_write]);
+                    let to_write = (&mut buffer).reader().read(buf)?;
 
                     self.state = State::Signatures {
                         buffer,
@@ -1527,8 +1530,8 @@ impl<R: std::io::Read> std::io::Read for SignGenerator<'_, R> {
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng};
-    use rand_chacha::ChaCha20Rng;
+    use chacha20::ChaCha20Rng;
+    use rand::{RngExt, SeedableRng};
     use testresult::TestResult;
 
     use super::*;
@@ -1539,8 +1542,8 @@ mod tests {
         },
         crypto::sym::SymmetricKeyAlgorithm,
         packet::SubpacketType,
-        types::{DecryptionKey, EskType, KeyDetails, Timestamp},
-        util::test::{check_strings, random_string, ChaosReader},
+        types::{DecryptionKey, EskType, KeyDetails, KeyId, Timestamp},
+        util::test::{ChaosReader, check_strings, random_string},
     };
 
     #[test]
@@ -1587,7 +1590,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
             assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
         }
     }
@@ -1606,7 +1616,7 @@ mod tests {
 
             let mut buf = vec![0u8; file_size];
             rng.fill(&mut buf[..]);
-            let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+            let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
             // encrypt it
             let s2k = crate::types::StringToKey::new_iterated(&mut rng, Default::default(), 2);
@@ -1628,7 +1638,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
             assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
         }
     }
@@ -1670,7 +1687,14 @@ mod tests {
 
                 assert!(decrypted.is_literal());
 
-                assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+                assert_eq!(
+                    decrypted
+                        .literal_data_header()
+                        .unwrap()
+                        .unwrap()
+                        .file_name(),
+                    ""
+                );
                 assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
             }
         }
@@ -1711,7 +1735,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
             assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
         }
     }
@@ -1741,7 +1772,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
             assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
         }
     }
@@ -1783,7 +1821,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
             assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
         }
     }
@@ -1840,7 +1885,14 @@ mod tests {
                 message.decrypt_the_ring(ring, false).expect("decryption");
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
             assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
 
             dbg!(&result);
@@ -1864,7 +1916,7 @@ mod tests {
 
             // Generate data
             let buf = random_string(&mut rng, file_size);
-            let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+            let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
             let mut builder = Builder::from_reader("plaintext.txt", &mut reader);
             builder.sign_text().partial_chunk_size(chunk_size).unwrap();
@@ -1876,7 +1928,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
 
             check_strings(
                 decrypted.as_data_string().unwrap(),
@@ -1905,7 +1964,7 @@ mod tests {
 
             // Generate data
             let buf = random_string(&mut rng, file_size);
-            let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+            let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
             let mut builder = Builder::from_reader("plaintext.txt", &mut reader);
             builder.sign_text().partial_chunk_size(chunk_size).unwrap();
@@ -1920,7 +1979,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
 
             check_strings(
                 decrypted.as_data_string().unwrap(),
@@ -1949,7 +2015,7 @@ mod tests {
 
             // Generate data
             let buf = random_string(&mut rng, file_size);
-            let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+            let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
             let mut builder = Builder::from_reader("plaintext.txt", &mut reader);
             builder
@@ -1974,7 +2040,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
 
             check_strings(
                 decrypted.as_data_string().unwrap(),
@@ -2001,7 +2074,7 @@ mod tests {
 
             // Generate data
             let buf = random_string(&mut rng, file_size);
-            let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+            let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
             println!("data:\n{}", hex::encode(buf.as_bytes()));
 
@@ -2024,7 +2097,10 @@ mod tests {
             assert!(message.is_one_pass_signed());
             message.verify(skey.public_key()).expect("signed");
 
-            assert_eq!(message.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                message.literal_data_header().unwrap().unwrap().file_name(),
+                ""
+            );
         }
     }
 
@@ -2048,7 +2124,7 @@ mod tests {
 
             // Generate data
             let buf = random_string(&mut rng, file_size);
-            let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+            let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
             println!(
                 "data:\n{}\n{} ({})",
@@ -2087,7 +2163,10 @@ mod tests {
             assert!(message.is_one_pass_signed());
             message.verify(skey.public_key()).expect("signed");
 
-            assert_eq!(message.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                message.literal_data_header().unwrap().unwrap().file_name(),
+                ""
+            );
         }
     }
 
@@ -2131,7 +2210,14 @@ mod tests {
 
             assert!(decrypted.is_literal());
 
-            assert_eq!(decrypted.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decrypted
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
             assert_eq!(&decrypted.as_data_vec().unwrap(), &buf);
         }
     }
@@ -2157,7 +2243,7 @@ mod tests {
 
             // Generate data
             let buf = random_string(&mut rng, file_size);
-            let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+            let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
             let mut builder = Builder::from_reader("plaintext.txt", &mut reader);
             builder
@@ -2196,7 +2282,14 @@ mod tests {
             );
             decompressed.verify(skey.public_key()).expect("signed");
 
-            assert_eq!(decompressed.literal_data_header().unwrap().file_name(), "");
+            assert_eq!(
+                decompressed
+                    .literal_data_header()
+                    .unwrap()
+                    .unwrap()
+                    .file_name(),
+                ""
+            );
         }
     }
 
@@ -2207,8 +2300,8 @@ mod tests {
     }
 
     #[test]
-    fn utf8_reader_partial_size_compression_zip_roundtrip_public_key_x25519_seipdv2_sign_twice(
-    ) -> TestResult {
+    fn utf8_reader_partial_size_compression_zip_roundtrip_public_key_x25519_seipdv2_sign_twice()
+    -> TestResult {
         let _ = pretty_env_logger::try_init();
         let mut rng = ChaCha20Rng::seed_from_u64(1);
 
@@ -2242,7 +2335,7 @@ mod tests {
 
                 // Generate data
                 let buf = random_string(&mut rng, file_size);
-                let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+                let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
                 let mut builder = Builder::from_reader("plaintext.txt", &mut reader);
                 builder
@@ -2294,15 +2387,22 @@ mod tests {
                 assert!(matches!(res[0], VerificationResult::Valid(_)));
                 assert!(matches!(res[1], VerificationResult::Valid(_)));
 
-                assert_eq!(decompressed.literal_data_header().unwrap().file_name(), "");
+                assert_eq!(
+                    decompressed
+                        .literal_data_header()
+                        .unwrap()
+                        .unwrap()
+                        .file_name(),
+                    ""
+                );
             }
         }
         Ok(())
     }
 
     #[test]
-    fn utf8_reader_partial_size_compression_zip_roundtrip_no_encryption_seipdv2_sign_twice(
-    ) -> TestResult {
+    fn utf8_reader_partial_size_compression_zip_roundtrip_no_encryption_seipdv2_sign_twice()
+    -> TestResult {
         let _ = pretty_env_logger::try_init();
         let mut rng = ChaCha20Rng::seed_from_u64(1);
 
@@ -2333,7 +2433,7 @@ mod tests {
 
                 // Generate data
                 let buf = random_string(&mut rng, file_size);
-                let mut reader = ChaosReader::new(rng.clone(), buf.clone());
+                let mut reader = ChaosReader::new(rng.fork(), buf.clone());
 
                 let mut builder = Builder::from_reader("plaintext.txt", &mut reader);
                 builder
@@ -2381,7 +2481,14 @@ mod tests {
                 };
                 assert_eq!(sig2.hash_alg().unwrap(), HashAlgorithm::Sha512);
 
-                assert_eq!(decompressed.literal_data_header().unwrap().file_name(), "");
+                assert_eq!(
+                    decompressed
+                        .literal_data_header()
+                        .unwrap()
+                        .unwrap()
+                        .file_name(),
+                    ""
+                );
             }
         }
         Ok(())
@@ -2444,6 +2551,17 @@ mod tests {
         builder
             .encrypt_to_key_anonymous(&mut rng, &skey.secret_subkeys[0].public_key())
             .unwrap();
+
+        // Regression test for an incorrect packet length calculation.
+        // Previously due to a bug packet length was calculated
+        // before removing the fingerprint.
+        // Anonymous v6 PKESK is shorter than non-anonymous v6 PKESK:
+        // <https://www.rfc-editor.org/rfc/rfc9580.html#section-5.1.2-3.2>
+        let pkesk = &builder.encryption.pub_esks[0];
+        assert_eq!(
+            pkesk.packet_header().packet_length().maybe_len(),
+            Some(u32::try_from(pkesk.write_len())?),
+        );
 
         let encrypted = builder.to_vec(&mut rng).unwrap();
 
@@ -2511,7 +2629,7 @@ mod tests {
             panic!("should be a signed message")
         };
 
-        let sig = reader.signature(0).unwrap();
+        let sig = reader.signature(0).unwrap().unwrap();
 
         let hashed = &sig.config().unwrap().hashed_subpackets;
         let unhashed = &sig.config().unwrap().unhashed_subpackets;
@@ -2525,9 +2643,11 @@ mod tests {
                 .unwrap(),
             SubpacketData::IssuerFingerprint(key.public_key().fingerprint())
         );
-        assert!(hashed
-            .iter()
-            .any(|sp| sp.typ() == SubpacketType::SignatureCreationTime));
+        assert!(
+            hashed
+                .iter()
+                .any(|sp| sp.typ() == SubpacketType::SignatureCreationTime)
+        );
         assert_eq!(
             hashed
                 .iter()

@@ -1,12 +1,11 @@
 use std::marker::PhantomData;
 
-use digest::{typenum::Unsigned, OutputSizeUser};
+use digest::{OutputSizeUser, typenum::Unsigned};
 use ecdsa::{
-    elliptic_curve::{generic_array::ArrayLength, CurveArithmetic},
-    hazmat::DigestPrimitive,
-    PrimeCurve, SignatureSize,
+    DigestAlgorithm, EcdsaCurve, PrimeCurve, SignatureSize,
+    elliptic_curve::{CurveArithmetic, array::ArraySize},
 };
-use signature::{hazmat::PrehashSigner, Keypair};
+use signature::{Keypair, hazmat::PrehashSigner};
 
 use crate::{
     adapter::PublicKey as HPublicKey,
@@ -14,7 +13,7 @@ use crate::{
         hash::{HashAlgorithm, KnownDigest},
         public_key::PublicKeyAlgorithm,
     },
-    errors::{ensure_eq, Result},
+    errors::{Result, ensure_eq},
     packet::{PubKeyInner, PublicKey},
     types::{
         EcdsaPublicParams, Fingerprint, KeyDetails, KeyId, KeyVersion, Mpi, Password, PublicParams,
@@ -25,7 +24,7 @@ use crate::{
 impl<C> HPublicKey for ecdsa::VerifyingKey<C>
 where
     Self: PgpEcdsaPublicKey,
-    C: PrimeCurve + CurveArithmetic,
+    C: PrimeCurve + CurveArithmetic + EcdsaCurve,
 {
     const PGP_ALGORITHM: PublicKeyAlgorithm = PublicKeyAlgorithm::ECDSA;
 
@@ -99,8 +98,8 @@ where
 
 impl<C, T> EcdsaSigner<T, C>
 where
-    C: PrimeCurve + DigestPrimitive,
-    SignatureSize<C>: ArrayLength<u8>,
+    C: PrimeCurve + DigestAlgorithm,
+    SignatureSize<C>: ArraySize,
     T: PrehashSigner<ecdsa::Signature<C>>,
     C::Digest: KnownDigest,
 {
@@ -126,8 +125,8 @@ where
 
 impl<C, T> SigningKey for EcdsaSigner<T, C>
 where
-    C: PrimeCurve + DigestPrimitive,
-    SignatureSize<C>: ArrayLength<u8>,
+    C: PrimeCurve + DigestAlgorithm,
+    SignatureSize<C>: ArraySize,
     T: PrehashSigner<ecdsa::Signature<C>>,
     C::Digest: KnownDigest,
 {
