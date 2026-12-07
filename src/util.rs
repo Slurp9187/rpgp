@@ -63,11 +63,34 @@ const BURN_STACK_SIZE: usize = 64 * 1024;
 /// the stack, and a large value built later in the same place carries them into the heap in
 /// its unused space. Called after an operation on secret material returns, this overwrites
 /// the region its callees used.
+///
+/// It only reaches frames below its caller, and in a release build the work it is meant to
+/// clean up after is often inlined into that caller, so its secrets sit in the caller's own
+/// frame and survive. Use [`burn_after`], which keeps the work in a frame of its own.
 #[inline(never)]
-pub(crate) fn burn_stack() {
+fn burn_stack() {
     let mut buf = [0u8; BURN_STACK_SIZE];
     zeroize::Zeroize::zeroize(&mut buf[..]);
     std::hint::black_box(&buf);
+}
+
+/// Runs `work` on secret material, then overwrites the stack it used (see [`burn_stack`]).
+///
+/// `work` runs in a frame that is never inlined into this one, and this one is never inlined
+/// into the caller, so every copy `work` and its callees leave on the stack lies below this
+/// frame and is overwritten. Only the result stays: it must hold no secret inline (a heap
+/// buffer that wipes itself is fine).
+#[inline(never)]
+pub(crate) fn burn_after<T>(work: impl FnOnce() -> T) -> T {
+    let out = run_apart(work);
+    burn_stack();
+    out
+}
+
+/// Calls `work` in a frame of its own.
+#[inline(never)]
+fn run_apart<T>(work: impl FnOnce() -> T) -> T {
+    work()
 }
 
 /// A fixed-size read buffer that never reallocates and wipes its whole allocation on drop.
