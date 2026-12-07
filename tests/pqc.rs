@@ -280,6 +280,40 @@ fn test_ml_kem_1024_x448() -> TestResult {
     Ok(())
 }
 
+/// RFC 9980 §4.3.1: a v3 PKESK for an ML-KEM composite carries AES-128, AES-192 or AES-256
+/// only, so a v1 SEIPD message under another cipher is refused and one under AES-128 works.
+#[test]
+fn ml_kem_v3_pkesk_takes_only_aes() -> TestResult {
+    let mut rng = ChaCha8Rng::seed_from_u64(3);
+    let key = gen_key(&mut rng)?;
+    let subkey = &key.to_public_key().public_subkeys[0];
+
+    for sym in [
+        SymmetricKeyAlgorithm::Camellia256,
+        SymmetricKeyAlgorithm::Twofish,
+        SymmetricKeyAlgorithm::CAST5,
+    ] {
+        let mut builder = MessageBuilder::from_bytes("", "Testing\n").seipd_v1(&mut rng, sym);
+        let refused = match builder.encrypt_to_key(&mut rng, subkey) {
+            Err(_) => true,
+            Ok(_) => builder
+                .to_armored_string(&mut rng, Default::default())
+                .is_err(),
+        };
+        assert!(refused, "{sym:?} was accepted for an ML-KEM v3 PKESK");
+    }
+
+    let mut builder = MessageBuilder::from_bytes("", "Testing\n")
+        .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES128);
+    builder.encrypt_to_key(&mut rng, subkey)?;
+    let out = builder.to_armored_string(&mut rng, Default::default())?;
+    let (msg, _) = Message::from_armor(out.as_bytes())?;
+    let mut msg = msg.decrypt(&Password::empty(), &key)?;
+    assert_eq!(msg.as_data_string()?, "Testing\n");
+
+    Ok(())
+}
+
 #[test]
 fn test_a_3_1_transferable_secret_key() -> TestResult {
     // Sample ML-DSA-65+Ed25519 with ML-KEM-768+X25519 Data

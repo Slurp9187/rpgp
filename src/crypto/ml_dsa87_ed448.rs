@@ -94,15 +94,7 @@ impl Serialize for SecretKey {
 
 impl Signer for SecretKey {
     fn sign(&self, hash: HashAlgorithm, digest: &[u8]) -> Result<SignatureBytes> {
-        ensure!(
-            ![
-                HashAlgorithm::Md5,
-                HashAlgorithm::Ripemd160,
-                HashAlgorithm::Sha1
-            ]
-            .contains(&hash),
-            "invalid hash algorithm"
-        );
+        hash.ensure_pqc_signature_hash()?;
 
         let ed448_sig = self.ed448.sign(digest);
         let mut bytes = ed448_sig.to_bytes().to_vec();
@@ -127,15 +119,7 @@ pub fn verify(
     hashed: &[u8],
     sig_bytes: &[u8],
 ) -> Result<()> {
-    ensure!(
-        ![
-            HashAlgorithm::Md5,
-            HashAlgorithm::Ripemd160,
-            HashAlgorithm::Sha1
-        ]
-        .contains(&hash),
-        "invalid hash algorithm"
-    );
+    hash.ensure_pqc_signature_hash()?;
     ensure_eq!(sig_bytes.len(), 114 + 4627, "invalid signature length");
 
     let ed_sig = cx448::Signature::try_from(&sig_bytes[..114])?;
@@ -229,6 +213,26 @@ mod tests {
         );
         for sig in [a, b] {
             verify_with(&public, &sig).unwrap();
+        }
+    }
+
+    /// RFC 9980 §5.2.3: a digest under 256 bits is refused when signing and when verifying.
+    #[test]
+    fn short_digests_are_refused() {
+        let key = fixture_key();
+        let public: crate::types::MlDsa87Ed448PublicParams = (&key).into();
+        let sig = sign(&key);
+        for hash in [
+            HashAlgorithm::Sha224,
+            HashAlgorithm::Sha1,
+            HashAlgorithm::Md5,
+            HashAlgorithm::Ripemd160,
+        ] {
+            assert!(key.sign(hash, &DIGEST).is_err(), "{hash} signed");
+            assert!(
+                verify(&public.ed448, &public.ml_dsa, hash, &DIGEST, &sig).is_err(),
+                "{hash} verified"
+            );
         }
     }
 }

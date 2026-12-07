@@ -435,23 +435,43 @@ impl Signature {
     /// Check if the hash algorithm is acceptable for the signature configuration
     /// (in particular, if it's allowed in combination with the public key algorithm).
     pub(crate) fn check_signature_hash_strength(config: &SignatureConfig) -> Result<()> {
+        // For all signature algorithms in RFC 9980,
+        // hash digest sizes of at least 256 bits are required:
+        //
+        // https://www.rfc-editor.org/info/rfc9980/#name-signature-packet-packet-typ
+        // https://www.rfc-editor.org/info/rfc9980/#name-signature-packet-packet-type
+        #[cfg(feature = "pqc")]
         if config.pub_alg.is_pqc() {
-            // For all signature algorithms in RFC 9980,
-            // hash digest sizes of at least 256 bits are required:
-            //
-            // https://www.rfc-editor.org/info/rfc9980/#name-signature-packet-packet-typ
-            // https://www.rfc-editor.org/info/rfc9980/#name-signature-packet-packet-type
+            config.hash_alg.ensure_pqc_signature_hash()?;
+        }
 
-            let Some(digest_size) = config.hash_alg.digest_size() else {
-                bail!("Illegal hash_alg setting {}", config.hash_alg);
-            };
+        #[cfg(not(feature = "pqc"))]
+        let _ = config;
 
+        Ok(())
+    }
+
+    /// RFC 9980 §7.2: a Subkey Binding Signature (type ID 0x18) over a subkey of an algorithm
+    /// RFC 9980 defines MUST NOT be made with MD5, SHA-1 or RIPEMD-160, and a receiving
+    /// implementation MUST treat one as invalid. This holds whatever the primary key's algorithm.
+    pub(crate) fn check_pqc_subkey_binding_hash(
+        config: &SignatureConfig,
+        subkey_alg: PublicKeyAlgorithm,
+    ) -> Result<()> {
+        #[cfg(feature = "pqc")]
+        if config.typ == SignatureType::SubkeyBinding && subkey_alg.is_pqc() {
             ensure!(
-                digest_size * 8 >= 256,
-                "PQC signatures must use hash algorithms with digest size >= 256 bits, {} is insufficient",
+                !matches!(
+                    config.hash_alg,
+                    HashAlgorithm::Md5 | HashAlgorithm::Sha1 | HashAlgorithm::Ripemd160
+                ),
+                "a subkey binding signature over a PQC subkey must not use {}",
                 config.hash_alg
             );
         }
+
+        #[cfg(not(feature = "pqc"))]
+        let _ = (config, subkey_alg);
 
         Ok(())
     }
@@ -683,6 +703,7 @@ impl Signature {
 
         Self::check_signature_key_version_alignment(&signer, config)?;
         Self::check_signature_hash_strength(config)?;
+        Self::check_pqc_subkey_binding_hash(config, signee.algorithm())?;
 
         let mut hasher = config.hash_alg.new_hasher()?;
 
@@ -2032,6 +2053,97 @@ pwsJtT3sJB2q5NoA
             flags.to_writer(&mut buf).unwrap();
             let new_flags = KeyFlags::try_from_reader(&mut &buf[..]).unwrap();
             prop_assert_eq!(flags, new_flags);
+        }
+    }
+}
+
+/// RFC 9980 §7.2: a subkey binding over a PQC subkey must not use MD5, SHA-1 or RIPEMD-160,
+/// whatever the primary key's algorithm; a receiver treats one as invalid.
+#[cfg(all(test, feature = "pqc"))]
+mod pqc_subkey_binding_tests {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use smallvec::smallvec;
+
+    use super::*;
+    use crate::{
+        composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder},
+        crypto::sym::SymmetricKeyAlgorithm,
+        types::{KeyVersion, Password},
+    };
+
+    /// A v4 RSA primary key, which can still sign with SHA-1, with a v4 ML-KEM-768+X25519
+    /// subkey (RFC 9980 §3.5 allows it).
+    fn v4_key_with_ml_kem_subkey() -> crate::composed::SignedSecretKey {
+        SecretKeyParamsBuilder::default()
+            .version(KeyVersion::V4)
+            .key_type(KeyType::Rsa(2048))
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("pqc-binding <pqc@example.org>".into())
+            .preferred_symmetric_algorithms(smallvec![SymmetricKeyAlgorithm::AES256])
+            .preferred_hash_algorithms(smallvec![HashAlgorithm::Sha256])
+            .subkey(
+                SubkeyParamsBuilder::default()
+                    .version(KeyVersion::V4)
+                    .key_type(KeyType::MlKem768X25519)
+                    .can_encrypt(EncryptionCaps::All)
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap()
+            .generate(ChaCha8Rng::seed_from_u64(1))
+            .unwrap()
+    }
+
+    /// Makes a subkey binding with `hash`, bypassing the signing-side check, as another
+    /// implementation might.
+    fn binding_with(key: &crate::composed::SignedSecretKey, hash: HashAlgorithm) -> Signature {
+        let primary = &key.primary_key;
+        let subkey = key.secret_subkeys[0].key.public_key();
+        let config = SignatureConfig::v4(SignatureType::SubkeyBinding, primary.algorithm(), hash);
+        let mut hasher = hash.new_hasher().unwrap();
+        serialize_for_hashing(primary.public_key(), &mut hasher).unwrap();
+        serialize_for_hashing(subkey, &mut hasher).unwrap();
+        let len = config.hash_signature_data(&mut hasher).unwrap();
+        hasher.update(&config.trailer(len).unwrap());
+        let digest = &hasher.finalize()[..];
+        let signature =
+            crate::types::SigningKey::sign(primary, &Password::empty(), hash, digest).unwrap();
+        Signature::from_config(config, [digest[0], digest[1]], signature).unwrap()
+    }
+
+    #[test]
+    fn weak_hash_binding_over_a_pqc_subkey_is_refused() {
+        let key = v4_key_with_ml_kem_subkey();
+        let primary = key.primary_key.public_key();
+        let subkey = key.secret_subkeys[0].key.public_key();
+
+        binding_with(&key, HashAlgorithm::Sha256)
+            .verify_subkey_binding(primary, subkey)
+            .expect("a SHA-256 binding verifies");
+
+        for hash in [
+            HashAlgorithm::Sha1,
+            HashAlgorithm::Ripemd160,
+            HashAlgorithm::Md5,
+        ] {
+            assert!(
+                binding_with(&key, hash)
+                    .verify_subkey_binding(primary, subkey)
+                    .is_err(),
+                "{hash} binding over a PQC subkey verified"
+            );
+
+            let config =
+                SignatureConfig::v4(SignatureType::SubkeyBinding, primary.algorithm(), hash);
+            assert!(
+                config
+                    .sign_subkey_binding(&key.primary_key, primary, &Password::empty(), subkey)
+                    .is_err(),
+                "{hash} binding over a PQC subkey was signed"
+            );
         }
     }
 }
