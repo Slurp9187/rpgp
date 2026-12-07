@@ -1,16 +1,16 @@
 use std::io;
 
 use log::warn;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 
 use crate::{
     armor,
-    composed::{self, signed_key::SignedKeyDetails, ArmorOptions},
+    composed::{self, ArmorOptions, signed_key::SignedKeyDetails},
     crypto::{
         hash::{HashAlgorithm, KnownDigest},
         public_key::PublicKeyAlgorithm,
     },
-    errors::{bail, ensure, ensure_eq, Result},
+    errors::{Result, bail, ensure, ensure_eq},
     packet::{self, Packet, PacketTrait, SignatureType},
     ser::Serialize,
     types::{
@@ -112,7 +112,17 @@ impl SignedPublicKey {
         }
     }
 
-    /// Verifies all stored bindings.
+    /// Verifies the binding signatures for each component of this object.
+    ///
+    /// This checks for cryptographically valid self-signatures for the primary key,
+    /// each subkey and each user id and user attribute.
+    ///
+    /// See [`SignedKeyDetails::verify_bindings`] and [`SignedPublicSubKey::verify_bindings`]
+    /// for details.
+    ///
+    /// Note: Semantical validity of components (e.g. expiration or revocation status)
+    /// must be evaluated independently!
+    /// rPGP does not currently implement this functionality.
     pub fn verify_bindings(&self) -> Result<()> {
         self.details.verify_bindings(&self.primary_key)?;
         for subkey in &self.public_subkeys {
@@ -151,9 +161,9 @@ impl SignedPublicKey {
 }
 
 impl EncryptionKey for SignedPublicKey {
-    fn encrypt<R: Rng + CryptoRng>(
+    fn encrypt<R: CryptoRng + ?Sized>(
         &self,
-        rng: R,
+        rng: &mut R,
         plain: &[u8],
         typ: EskType,
     ) -> Result<PkeskBytes> {
@@ -192,7 +202,7 @@ impl KeyDetails for SignedPublicKey {
 }
 
 impl Imprint for SignedPublicKey {
-    fn imprint<D: KnownDigest>(&self) -> Result<generic_array::GenericArray<u8, D::OutputSize>> {
+    fn imprint<D: KnownDigest>(&self) -> Result<hybrid_array::Array<u8, D::OutputSize>> {
         self.primary_key.imprint::<D>()
     }
 }
@@ -234,7 +244,7 @@ impl SignedPublicKey {
     /// "Embedded primary key binding signature", is included.
     /// See <https://www.rfc-editor.org/rfc/rfc9580.html#sigtype-primary-binding>
     pub fn bind_with_signing_key<R, K>(
-        mut rng: R,
+        rng: &mut R,
         primary_signer: &K,
         primary_key: packet::PublicKey,
         details: composed::KeyDetails,
@@ -242,7 +252,7 @@ impl SignedPublicKey {
         public_subkeys: Vec<SignedPublicSubKey>,
     ) -> Result<Self>
     where
-        R: CryptoRng + Rng,
+        R: CryptoRng + ?Sized,
         K: SigningKey,
     {
         // Prevent callers from accidentally using an unrelated signing key
@@ -252,7 +262,7 @@ impl SignedPublicKey {
             "Signing key fingerprint must match primary public key fingerprint"
         );
 
-        let details = details.sign(&mut rng, primary_signer, &primary_key, key_pw)?;
+        let details = details.sign(rng, primary_signer, &primary_key, key_pw)?;
         Ok(Self {
             primary_key,
             details,
@@ -289,6 +299,24 @@ impl SignedPublicSubKey {
         SignedPublicSubKey { key, signatures }
     }
 
+    /// Verifies that all subkey signatures are cryptographically valid
+    /// and there is at least one signature.
+    ///
+    /// `key` should usually be set to the associated primary key.
+    ///
+    /// Both "Subkey Binding Signature (type ID 0x18)"
+    /// and "Subkey Revocation Signature (Type ID 0x28)"
+    /// signatures are accepted by this function,
+    /// so a subkey verifies successfully even if it is only bound by a revocation signature.
+    ///
+    /// A valid embedded "backward" signature is expected if the signature type is
+    /// "SubkeyBinding", and the "Key Flags" mark the subkey as "data signing capable".
+    ///
+    /// Note: This function only checks for cryptographically valid self-signatures!
+    /// It does not evaluate validity of a subkey for a particular purpose,
+    /// its expiration- or revocation-status.
+    ///
+    /// The subkey's semantical validity must be evaluated independently!
     pub fn verify_bindings<V>(&self, key: &V) -> Result<()>
     where
         V: VerifyingKey + Serialize,
@@ -299,8 +327,10 @@ impl SignedPublicSubKey {
         for sig in &self.signatures {
             sig.verify_subkey_binding(key, &self.key)?;
 
-            // If the subkey is signing capable, check the embedded backward signature
-            if sig.key_flags().sign() {
+            // If the signature is a "positive" subkey binding, and the subkey is marked as
+            // signing-capable, check the embedded "backward" signature (with which the subkey
+            // agrees to being associated with the primary).
+            if sig.typ() == Some(SignatureType::SubkeyBinding) && sig.key_flags().sign() {
                 let Some(backsig) = sig.embedded_signature() else {
                     bail!("missing embedded signature for signing capable subkey");
                 };
@@ -313,9 +343,9 @@ impl SignedPublicSubKey {
 }
 
 impl EncryptionKey for SignedPublicSubKey {
-    fn encrypt<R: Rng + CryptoRng>(
+    fn encrypt<R: CryptoRng + ?Sized>(
         &self,
-        rng: R,
+        rng: &mut R,
         plain: &[u8],
         typ: EskType,
     ) -> Result<PkeskBytes> {
@@ -324,7 +354,7 @@ impl EncryptionKey for SignedPublicSubKey {
 }
 
 impl Imprint for SignedPublicSubKey {
-    fn imprint<D: KnownDigest>(&self) -> Result<generic_array::GenericArray<u8, D::OutputSize>> {
+    fn imprint<D: KnownDigest>(&self) -> Result<hybrid_array::Array<u8, D::OutputSize>> {
         self.key.imprint::<D>()
     }
 }

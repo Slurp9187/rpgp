@@ -5,11 +5,11 @@ use bytes::Bytes;
 
 use crate::{
     crypto::{
-        ecc_curve::{ecc_curve_from_oid, ECCCurve},
+        ecc_curve::{ECCCurve, ecc_curve_from_oid},
         hash::HashAlgorithm,
         sym::SymmetricKeyAlgorithm,
     },
-    errors::{bail, ensure_eq, format_err, Result},
+    errors::{Result, bail, ensure_eq, format_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
     types::Mpi,
@@ -211,7 +211,7 @@ impl Serialize for EcdhPublicParams {
 
                 // https://www.ietf.org/archive/id/draft-wussler-openpgp-forwarding-00.html#name-generating-the-forwardee-ke
                 #[cfg(feature = "draft-wussler-openpgp-forwarding")]
-                if matches![ecdh_kdf_type, EcdhKdfType::Replaced { .. }] {
+                if matches!(ecdh_kdf_type, EcdhKdfType::Replaced { .. }) {
                     sum += 20
                 }
             }
@@ -363,7 +363,9 @@ impl EcdhPublicParams {
             ECCCurve::Curve25519Legacy => {
                 ensure_eq!(p.len(), 33, "invalid public key length");
                 // public part of the ephemeral key (removes 0x40 prefix)
-                let public_key = &p.as_ref()[1..];
+                let Some(public_key) = p.as_ref().get(1..) else {
+                    bail!("invalid public key length");
+                };
 
                 // create montgomery point
                 let mut public_key_arr = [0u8; 32];
@@ -408,14 +410,15 @@ impl EcdhPublicParams {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use elliptic_curve::Generate;
     use proptest::prelude::*;
-    use rand::{RngCore, SeedableRng};
+    use rand::{Rng, SeedableRng};
 
     use super::*;
 
     proptest::prop_compose! {
         pub fn ecdh_curve25519_gen()(seed: u64) -> x25519_dalek::PublicKey {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+             let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
             let mut secret_key_bytes = [0u8; 32];
             rng.fill_bytes(&mut secret_key_bytes);
 
@@ -426,22 +429,22 @@ pub(super) mod tests {
 
     proptest::prop_compose! {
         pub fn ecdh_p256_gen()(seed: u64) -> elliptic_curve::PublicKey<p256::NistP256> {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-            elliptic_curve::SecretKey::<p256::NistP256>::random(&mut rng).public_key()
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            elliptic_curve::SecretKey::<p256::NistP256>::generate_from_rng(&mut rng).public_key()
         }
     }
 
     proptest::prop_compose! {
         pub fn ecdh_p384_gen()(seed: u64) -> elliptic_curve::PublicKey<p384::NistP384> {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-            elliptic_curve::SecretKey::<p384::NistP384>::random(&mut rng).public_key()
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            elliptic_curve::SecretKey::<p384::NistP384>::generate_from_rng(&mut rng).public_key()
         }
     }
 
     proptest::prop_compose! {
         pub fn ecdh_p521_gen()(seed: u64) -> elliptic_curve::PublicKey<p521::NistP521> {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-            elliptic_curve::SecretKey::<p521::NistP521>::random(&mut rng).public_key()
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            elliptic_curve::SecretKey::<p521::NistP521>::generate_from_rng(&mut rng).public_key()
         }
     }
 

@@ -1,15 +1,15 @@
-use rand::{CryptoRng, Rng, RngCore};
+use rand::CryptoRng;
 use slh_dsa::Shake128s;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    crypto::{hash::HashAlgorithm, Signer},
-    errors::{ensure_eq, format_err, Result},
+    crypto::{Signer, hash::HashAlgorithm},
+    errors::{Result, ensure_eq, format_err},
     ser::Serialize,
     types::{SignatureBytes, SlhDsaShake128sPublicParams},
 };
 
-/// Size in bytes of each of the three seeds (FIPS 205's n).
+/// Size in bytes of each SLH-DSA seed and of `opt_rand` (FIPS 205's n).
 const N: usize = 16;
 
 /// Size in bytes of the serialized secret key.
@@ -41,17 +41,8 @@ impl From<&SecretKey> for SlhDsaShake128sPublicParams {
 
 impl SecretKey {
     /// Generate an Ed448 `SecretKey`.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R) -> Self {
-        // slh-dsa 0.2 takes a rand_core 0.10 generator and this one is rand 0.8, so draw the
-        // three seeds in the order `SigningKey::new` does (sk_seed, sk_prf, pk_seed) and build
-        // the key from them (FIPS 205 slh_keygen_internal): a seeded generator gives the same key.
-        let mut seeds = Zeroizing::new([0u8; 3 * N]);
-        rng.fill_bytes(&mut seeds[..]);
-        let key = slh_dsa::SigningKey::<Shake128s>::slh_keygen_internal(
-            &seeds[..N],
-            &seeds[N..2 * N],
-            &seeds[2 * N..],
-        );
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
+        let key = slh_dsa::SigningKey::<Shake128s>::new(rng);
 
         SecretKey {
             bytes: Zeroizing::new(key.to_bytes().into()),
@@ -85,7 +76,8 @@ impl Signer for SecretKey {
 
         // Hedged SLH-DSA (fresh randomness, empty context), as RFC 9980 §6.1.2 and §9.3 specify.
         let mut opt_rand = [0u8; N];
-        rand::rngs::OsRng.fill_bytes(&mut opt_rand);
+        getrandom::fill(&mut opt_rand)
+            .map_err(|e| format_err!("the OS random number generator failed: {}", e))?;
         self.sign_with_randomizer(digest, &opt_rand)
     }
 }
@@ -135,9 +127,9 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    use chacha20::ChaCha8Rng;
     use proptest::prelude::*;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
 
     use super::*;
 
@@ -162,7 +154,7 @@ mod tests {
     fn same_key_and_signature_as_slh_dsa_0_0_3() {
         use sha2::{Digest, Sha256};
 
-        let key = SecretKey::generate(ChaCha8Rng::seed_from_u64(7));
+        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
         let public = SlhDsaShake128sPublicParams::from(&key);
         // The deterministic variant (opt_rand = PK.seed, FIPS 205 §10.2.1) reproduces the bytes
         // slh-dsa 0.0.3 signed, so the only change since is the fresh randomness.
@@ -194,7 +186,7 @@ mod tests {
     /// verify, and neither is the deterministic one.
     #[test]
     fn hedged_signatures_differ_and_verify() {
-        let key = SecretKey::generate(ChaCha8Rng::seed_from_u64(7));
+        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
         let public = SlhDsaShake128sPublicParams::from(&key);
         let sign = |k: &SecretKey| match k.sign(HashAlgorithm::Sha3_256, b"msg").unwrap() {
             SignatureBytes::Native(sig) => sig.to_vec(),
@@ -220,7 +212,7 @@ mod tests {
     /// RFC 9980 §6.1.3: a digest under 256 bits is refused when signing and when verifying.
     #[test]
     fn short_digests_are_refused() {
-        let key = SecretKey::generate(ChaCha8Rng::seed_from_u64(7));
+        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
         let public = SlhDsaShake128sPublicParams::from(&key);
         let SignatureBytes::Native(sig) = key.sign(HashAlgorithm::Sha256, b"msg").unwrap() else {
             panic!("expected native signature bytes");

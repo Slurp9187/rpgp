@@ -1,11 +1,11 @@
 use ml_dsa::MlDsa65;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use signature::{Signer as _, Verifier};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
-    crypto::{hash::HashAlgorithm, Signer},
-    errors::{ensure, ensure_eq, format_err, Result},
+    crypto::{Signer, hash::HashAlgorithm},
+    errors::{Result, bail, ensure, ensure_eq, format_err},
     ser::Serialize,
     types::{MlDsa65Ed25519PublicParams, SignatureBytes},
 };
@@ -40,8 +40,8 @@ impl From<&SecretKey> for MlDsa65Ed25519PublicParams {
 
 impl SecretKey {
     /// Generate an Ed448 `SecretKey`.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R) -> Self {
-        let ed25519 = ed25519_dalek::SigningKey::generate(&mut rng);
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
+        let ed25519 = ed25519_dalek::SigningKey::generate(rng);
         let mut ml_dsa_seed = [0u8; ML_DSA65_KEY_LEN];
         rng.fill_bytes(&mut ml_dsa_seed);
         let ml_dsa = Box::new(ml_dsa::SigningKey::from_seed(&ml_dsa_seed.into()));
@@ -115,10 +115,13 @@ pub fn verify(
     hash.ensure_pqc_signature_hash()?;
     ensure_eq!(sig_bytes.len(), 64 + 3309, "invalid signature length");
 
-    let ed_sig = ed25519_dalek::Signature::try_from(&sig_bytes[..64])?;
+    let Some((ed_bytes, ml_bytes)) = sig_bytes.split_at_checked(64) else {
+        bail!("invalid signature length");
+    };
+    let ed_sig = ed25519_dalek::Signature::try_from(ed_bytes)?;
     ed_key.verify(hashed, &ed_sig)?;
 
-    let ml_sig = ml_dsa::Signature::<MlDsa65>::try_from(&sig_bytes[64..])
+    let ml_sig = ml_dsa::Signature::<MlDsa65>::try_from(ml_bytes)
         .map_err(|_| format_err!("invalid ML-DSA signature encoding"))?;
     ensure!(
         ml_dsa_key.verify_with_context(hashed, &[], &ml_sig),
@@ -130,9 +133,9 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    use chacha20::ChaCha8Rng;
     use proptest::prelude::*;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
 
     use super::*;
 

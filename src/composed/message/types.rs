@@ -8,12 +8,12 @@ use super::reader::{
 };
 use crate::{
     armor,
-    composed::{message::decrypt::*, signed_key::SignedSecretKey, FullSignaturePacket},
+    composed::{FullSignaturePacket, message::decrypt::*, signed_key::SignedSecretKey},
     crypto::sym::SymmetricKeyAlgorithm,
-    errors::{bail, ensure, ensure_eq, format_err, Error, Result},
+    errors::{Error, Result, bail, ensure, ensure_eq, format_err},
     packet::{
         InnerSignature, LiteralDataHeader, Packet, PacketHeader, PacketTrait, ProtectedDataConfig,
-        PublicKeyEncryptedSessionKey, Signature, SymKeyEncryptedSessionKey,
+        PublicKeyEncryptedSessionKey, Signature, SignatureType, SymKeyEncryptedSessionKey,
     },
     parsing_reader::BufReadParsing,
     ser::Serialize,
@@ -37,11 +37,11 @@ pub enum MessageReader<'a> {
 }
 
 impl MessageReader<'_> {
-    pub fn get_mut(&mut self) -> &mut Self {
+    pub fn get_mut(&mut self) -> io::Result<&mut Self> {
         match self {
-            Self::Compressed(r) => r.get_mut().get_mut(),
-            Self::Edata(r) => r.get_mut().get_mut().get_mut(),
-            Self::Reader(_r) => self,
+            Self::Compressed(r) => r.get_mut()?.get_mut(),
+            Self::Edata(r) => r.get_mut()?.get_mut()?.get_mut(),
+            Self::Reader(_r) => Ok(self),
         }
     }
 
@@ -92,7 +92,7 @@ impl MessageReader<'_> {
 
         match self {
             MessageReader::Compressed(r) => {
-                let compressed_body_reader = r.get_mut();
+                let compressed_body_reader = r.get_mut()?;
 
                 // discard excess data in the compressed packet
                 let excess = compressed_body_reader.drain()?;
@@ -100,7 +100,7 @@ impl MessageReader<'_> {
                     debug!("discarded excess data in compressed packet: {excess}");
                 }
 
-                let message_reader = compressed_body_reader.get_mut();
+                let message_reader = compressed_body_reader.get_mut()?;
                 message_reader.check_trailing_data()?;
             }
             MessageReader::Edata(e) => {
@@ -108,7 +108,7 @@ impl MessageReader<'_> {
                 let parser = crate::packet::PacketParser::new(&mut inner_reader);
                 check_next_packet(parser)?;
 
-                let message_reader = inner_reader.get_mut().get_mut();
+                let message_reader = inner_reader.get_mut()?.get_mut()?;
                 message_reader.check_trailing_data()?;
             }
             MessageReader::Reader(r) => {
@@ -255,31 +255,32 @@ pub(crate) enum MessageParts {
 }
 
 impl<'a> Message<'a> {
-    pub(crate) fn into_parts(self) -> (MessageReader<'a>, MessageParts) {
+    pub(crate) fn into_parts(self) -> io::Result<(MessageReader<'a>, MessageParts)> {
         match self {
             Message::Literal { reader, is_nested } => {
-                debug_assert!(reader.is_done());
-                let packet_header = reader.packet_header();
-                let header = reader.data_header().clone();
-                (
-                    reader.into_inner().into_inner(),
+                debug_assert!(reader.is_done().unwrap_or(false));
+
+                let packet_header = reader.packet_header()?;
+                let header = reader.data_header()?.clone();
+                Ok((
+                    reader.into_inner()?.into_inner()?,
                     MessageParts::Literal {
                         packet_header,
                         header,
                         is_nested,
                     },
-                )
+                ))
             }
             Message::Compressed { reader, is_nested } => {
                 assert!(reader.is_done());
-                let packet_header = reader.packet_header();
-                (
-                    reader.into_inner().into_inner(),
+                let packet_header = reader.packet_header()?;
+                Ok((
+                    reader.into_inner()?.into_inner()?,
                     MessageParts::Compressed {
                         packet_header,
                         is_nested,
                     },
-                )
+                ))
             }
             Message::Signed { reader, is_nested } => {
                 let SignatureManyReader::Done {
@@ -291,8 +292,8 @@ impl<'a> Message<'a> {
                     panic!("invalid state");
                 };
 
-                let (reader, parts) = source.into_parts();
-                (
+                let (reader, parts) = source.into_parts()?;
+                Ok((
                     reader,
                     MessageParts::SignedOnePass {
                         hashes,
@@ -300,7 +301,7 @@ impl<'a> Message<'a> {
                         parts: Box::new(parts),
                         is_nested,
                     },
-                )
+                ))
             }
             Message::Encrypted {
                 esk,
@@ -308,44 +309,44 @@ impl<'a> Message<'a> {
                 is_nested,
             } => match edata {
                 Edata::SymEncryptedData { reader } => {
-                    let packet_header = reader.packet_header();
-                    (
-                        reader.into_inner().into_inner(),
+                    let packet_header = reader.packet_header()?;
+                    Ok((
+                        reader.into_inner()?.into_inner()?,
                         MessageParts::Encrypted {
                             packet_header,
                             esk,
                             config: None,
                             is_nested,
                         },
-                    )
+                    ))
                 }
                 Edata::SymEncryptedProtectedData { reader } => {
                     assert!(reader.is_done());
-                    let packet_header = reader.packet_header();
+                    let packet_header = reader.packet_header()?;
                     let config = Some(reader.config().clone());
-                    (
-                        reader.into_inner().into_inner(),
+                    Ok((
+                        reader.into_inner()?.into_inner()?,
                         MessageParts::Encrypted {
                             packet_header,
                             esk,
                             config,
                             is_nested,
                         },
-                    )
+                    ))
                 }
                 Edata::GnupgAeadData { reader } => {
                     assert!(reader.is_done());
-                    let packet_header = reader.packet_header();
+                    let packet_header = reader.packet_header()?;
                     let config = Some(reader.config().clone());
-                    (
-                        reader.into_inner().into_inner(),
+                    Ok((
+                        reader.into_inner()?.into_inner()?,
                         MessageParts::Encrypted {
                             packet_header,
                             esk,
                             config,
                             is_nested,
                         },
-                    )
+                    ))
                 }
             },
         }
@@ -669,7 +670,7 @@ impl Read for Edata<'_> {
 }
 
 impl<'a> Edata<'a> {
-    pub fn packet_header(&self) -> PacketHeader {
+    pub fn packet_header(&self) -> io::Result<PacketHeader> {
         match self {
             Self::SymEncryptedData { reader } => reader.packet_header(),
             Self::SymEncryptedProtectedData { reader } => reader.packet_header(),
@@ -677,11 +678,11 @@ impl<'a> Edata<'a> {
         }
     }
 
-    pub fn tag(&self) -> Tag {
-        self.packet_header().tag()
+    pub fn tag(&self) -> io::Result<Tag> {
+        Ok(self.packet_header()?.tag())
     }
 
-    pub fn get_mut(&mut self) -> &mut PacketBodyReader<MessageReader<'a>> {
+    pub fn get_mut(&mut self) -> io::Result<&mut PacketBodyReader<MessageReader<'a>>> {
         match self {
             Self::SymEncryptedData { reader } => reader.get_mut(),
             Self::SymEncryptedProtectedData { reader } => reader.get_mut(),
@@ -711,7 +712,7 @@ impl<'a> Edata<'a> {
         key: &PlainSessionKey,
         options: DecryptionOptions,
     ) -> Result<()> {
-        let protected = self.tag() == Tag::SymEncryptedProtectedData;
+        let protected = self.tag()? == Tag::SymEncryptedProtectedData;
         debug!("decrypt_permissive {options:?}: protected = {protected:?}");
 
         match self {
@@ -781,7 +782,7 @@ impl<'a> Message<'a> {
 
         match self {
             Message::Signed { reader, .. } => {
-                for i in 0..reader.num_signatures() {
+                for i in 0..reader.num_signatures()? {
                     for (key, res) in keys.iter().zip(out.iter_mut()) {
                         match self.verify_nested_explicit(i, *key) {
                             Ok(sig) => {
@@ -830,10 +831,10 @@ impl<'a> Message<'a> {
     ) -> Result<&Signature> {
         match self {
             Message::Signed { reader, .. } => {
-                let Some(calculated_hash) = reader.hash(index) else {
+                let Some(calculated_hash) = reader.hash(index)? else {
                     bail!("cannot verify message before reading it to the end");
                 };
-                let Some(signature) = reader.signature(index) else {
+                let Some(signature) = reader.signature(index)? else {
                     bail!("cannot verify message before reading the final signature packet");
                 };
                 let InnerSignature::Known {
@@ -857,9 +858,18 @@ impl<'a> Message<'a> {
                 // high 16 bits in the signature packet, even though RFC 9580 doesn't strictly require this)
                 ensure_eq!(
                     signed_hash_value,
-                    &calculated_hash[0..2],
+                    calculated_hash.get(0..2).unwrap_or_default(),
                     "signature: invalid signed hash value"
                 );
+
+                ensure!(
+                    [SignatureType::Binary, SignatureType::Text].contains(&config.typ),
+                    format!("signature: unacceptable type {:?}", config.typ)
+                );
+
+                Signature::check_signature_key_version_alignment(key, config)?;
+                Signature::check_signature_hash_strength(config)?;
+
                 key.verify(config.hash_alg, calculated_hash, signature_bytes)?;
                 Ok(signature)
             }
@@ -976,7 +986,7 @@ impl<'a> Message<'a> {
         let Message::Signed { reader, .. } = self else {
             return false;
         };
-        reader.num_one_pass_signatures() > 0
+        reader.num_one_pass_signatures().unwrap_or(0) > 0
     }
 
     pub fn is_encrypted(&self) -> bool {
@@ -998,20 +1008,20 @@ impl<'a> Message<'a> {
     }
 
     /// If this is a literal message, returns the literal data header
-    pub fn literal_data_header(&self) -> Option<&LiteralDataHeader> {
+    pub fn literal_data_header(&self) -> io::Result<Option<&LiteralDataHeader>> {
         match self {
-            Self::Literal { reader, .. } => Some(reader.data_header()),
-            Self::Compressed { .. } => None,
-            Self::Signed { reader, .. } => reader.get_ref().literal_data_header(),
-            Self::Encrypted { .. } => None,
+            Self::Literal { reader, .. } => Ok(Some(reader.data_header()?)),
+            Self::Compressed { .. } => Ok(None),
+            Self::Signed { reader, .. } => reader.get_ref()?.literal_data_header(),
+            Self::Encrypted { .. } => Ok(None),
         }
     }
 
-    pub fn packet_header(&self) -> PacketHeader {
+    pub fn packet_header(&self) -> io::Result<PacketHeader> {
         match self {
             Self::Literal { reader, .. } => reader.packet_header(),
             Self::Compressed { reader, .. } => reader.packet_header(),
-            Self::Signed { reader, .. } => reader.get_ref().packet_header(),
+            Self::Signed { reader, .. } => reader.get_ref()?.packet_header(),
             Self::Encrypted { edata, .. } => edata.packet_header(),
         }
     }
@@ -1064,7 +1074,7 @@ impl<'a> Message<'a> {
         Ok(out)
     }
 
-    pub fn into_inner(self) -> PacketBodyReader<MessageReader<'a>> {
+    pub fn into_inner(self) -> io::Result<PacketBodyReader<MessageReader<'a>>> {
         match self {
             Self::Literal { reader, .. } => reader.into_inner(),
             Self::Compressed { reader, .. } => reader.into_inner(),
@@ -1077,11 +1087,11 @@ impl<'a> Message<'a> {
         }
     }
 
-    pub fn get_mut(&mut self) -> &mut PacketBodyReader<MessageReader<'a>> {
+    pub fn get_mut(&mut self) -> io::Result<&mut PacketBodyReader<MessageReader<'a>>> {
         match self {
             Self::Literal { reader, .. } => reader.get_mut(),
             Self::Compressed { reader, .. } => reader.get_mut(),
-            Self::Signed { reader, .. } => reader.get_mut().get_mut(),
+            Self::Signed { reader, .. } => reader.get_mut()?.get_mut(),
             Self::Encrypted { edata, .. } => match edata {
                 Edata::SymEncryptedData { reader } => reader.get_mut(),
                 Edata::SymEncryptedProtectedData { reader } => reader.get_mut(),
@@ -1112,7 +1122,7 @@ impl<'a> Message<'a> {
         debug!("checking trailing data");
 
         // drain the inner reader to ensure no trailing data is contained
-        let inner = self.get_mut().get_mut();
+        let inner = self.get_mut()?.get_mut()?;
         inner.check_trailing_data()
     }
 
@@ -1204,7 +1214,9 @@ impl TheRing<'_> {
             // Do we have a session key already?
             if !self.session_keys.is_empty() {
                 let session_key = self.session_keys.remove(0);
-                result.session_keys[0] = InnerRingResult::Ok;
+                if let Some(first) = result.session_keys.first_mut() {
+                    *first = InnerRingResult::Ok;
+                }
                 return Ok((Some(session_key), result));
             }
         }
@@ -1235,8 +1247,13 @@ impl TheRing<'_> {
 
         for esk in &pkesks {
             debug!("checking esk: {:?}/{:?}", esk.id(), esk.fingerprint());
-            for (i, key) in self.secret_keys.iter().enumerate() {
-                result.secret_keys[i] = InnerRingResult::NoMatch;
+            for (i, (key, key_result)) in self
+                .secret_keys
+                .iter()
+                .zip(&mut result.secret_keys)
+                .enumerate()
+            {
+                *key_result = InnerRingResult::NoMatch;
 
                 let typ = match esk.version() {
                     PkeskVersion::V3 => EskType::V3_4,
@@ -1262,7 +1279,7 @@ impl TheRing<'_> {
                         key.primary_key.secret_params().is_encrypted(),
                     );
 
-                    result.secret_keys[i] = res;
+                    *key_result = res;
 
                     if let Some(session_key) = session_key {
                         pkesk_session_keys.push((i, session_key));
@@ -1273,7 +1290,7 @@ impl TheRing<'_> {
                 for subkey in &key.secret_subkeys {
                     // Once we have found a session key with `key`, stop considering more subkeys.
                     // (This avoids potentially overwriting a good decryption result with failed ones.)
-                    if result.secret_keys[i] == InnerRingResult::Ok {
+                    if *key_result == InnerRingResult::Ok {
                         break;
                     }
 
@@ -1285,9 +1302,12 @@ impl TheRing<'_> {
                         if !self.decrypt_options.draft_forwarding
                             && subkey.key.public_key().is_forwardee_key()
                         {
-                            debug!("draft_forwarding unset in DecryptionOptions, not trying forwardee key: {:?}",  subkey.key.public_key().fingerprint());
+                            debug!(
+                                "draft_forwarding unset in DecryptionOptions, not trying forwardee key: {:?}",
+                                subkey.key.public_key().fingerprint()
+                            );
 
-                            result.secret_keys[i] = InnerRingResult::Invalid;
+                            *key_result = InnerRingResult::Invalid;
                             continue; // go to next subkey
                         }
 
@@ -1298,7 +1318,7 @@ impl TheRing<'_> {
                             subkey.secret_params().is_encrypted(),
                         );
 
-                        result.secret_keys[i] = res;
+                        *key_result = res;
 
                         if let Some(session_key) = session_key {
                             pkesk_session_keys.push((i, session_key));
@@ -1312,7 +1332,12 @@ impl TheRing<'_> {
         let mut skesk_session_keys: Vec<(usize, PlainSessionKey)> = Vec::new();
 
         for esk in skesks {
-            for (i, pw) in self.message_password.iter().enumerate() {
+            for (i, (pw, pw_result)) in self
+                .message_password
+                .iter()
+                .zip(&mut result.message_password)
+                .enumerate()
+            {
                 // Skip v5 SKESK unless gnupg_aead is enabled
                 if !self.decrypt_options.gnupg_aead && esk.version() == SkeskVersion::V5 {
                     debug!("skipping v5 SKESK because allow_gnupg_aead is not enabled: {esk:?}");
@@ -1322,11 +1347,11 @@ impl TheRing<'_> {
                 match decrypt_session_key_with_password(esk, pw) {
                     Ok(session_key) => {
                         skesk_session_keys.push((i, session_key));
-                        result.message_password[i] = InnerRingResult::Ok;
+                        *pw_result = InnerRingResult::Ok;
                         break;
                     }
                     Err(_err) => {
-                        result.message_password[i] = InnerRingResult::Invalid;
+                        *pw_result = InnerRingResult::Invalid;
                     }
                 }
             }
@@ -1520,8 +1545,8 @@ impl<'a> From<Option<&'a armor::Headers>> for ArmorOptions<'a> {
 mod tests {
     use std::{fs, io::BufReader};
 
+    use chacha20::ChaCha8Rng;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
 
     use super::*;
     use crate::{
@@ -1980,7 +2005,7 @@ mod tests {
         .unwrap();
 
         let pkey = skey.public_key();
-        let rng = ChaCha8Rng::seed_from_u64(0);
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
 
         let mut builder = MessageBuilder::from_bytes("hello.txt", "hello world\n".as_bytes());
         builder
@@ -1988,7 +2013,7 @@ mod tests {
             .sign(&*skey, Password::empty(), HashAlgorithm::Sha256);
 
         let armored = builder
-            .to_armored_string(rng, ArmorOptions::default())
+            .to_armored_string(&mut rng, ArmorOptions::default())
             .expect("serialize");
         // fs::write("./message-string-signed-x25519.asc", &armored).unwrap();
 
@@ -2007,13 +2032,13 @@ mod tests {
         .unwrap();
 
         let pkey = skey.public_key();
-        let rng = ChaCha8Rng::seed_from_u64(0);
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
 
         let mut builder = MessageBuilder::from_bytes("hello.txt", "hello world\n".as_bytes());
         builder.sign(&*skey, Password::empty(), HashAlgorithm::Sha256);
 
         let armored = builder
-            .to_armored_string(rng, ArmorOptions::default())
+            .to_armored_string(&mut rng, ArmorOptions::default())
             .expect("serialize");
         // fs::write("./message-bytes-signed-x25519.asc", &armored).unwrap();
 
@@ -2033,14 +2058,14 @@ mod tests {
         .unwrap();
 
         let pkey = skey.public_key();
-        let rng = ChaCha8Rng::seed_from_u64(0);
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
 
         let mut builder = MessageBuilder::from_bytes("hello.txt", "hello world\n".as_bytes());
         builder.sign(&*skey, Password::empty(), HashAlgorithm::Sha256);
         builder.compression(CompressionAlgorithm::ZLIB);
 
         let armored = builder
-            .to_armored_string(rng, ArmorOptions::default())
+            .to_armored_string(&mut rng, ArmorOptions::default())
             .expect("serialize");
         // fs::write("./message-bytes-compressed-signed-x25519.asc", &armored).unwrap();
 
@@ -2106,13 +2131,13 @@ mod tests {
         .unwrap();
         let pkey = skey.public_key();
 
-        let rng = ChaCha8Rng::seed_from_u64(0);
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
 
         let mut builder = MessageBuilder::from_bytes("hello.txt", "hello world\n".as_bytes());
         builder.sign(&*skey, Password::from("test"), HashAlgorithm::Sha256);
 
         let armored = builder
-            .to_armored_string(rng, ArmorOptions::default())
+            .to_armored_string(&mut rng, ArmorOptions::default())
             .expect("serialize");
 
         // fs::write("./message-string-signed-rsa.asc", &armored).unwrap();
@@ -2135,7 +2160,7 @@ mod tests {
         let pkey = skey.public_key();
 
         for _ in 0..100 {
-            let rng = ChaCha8Rng::seed_from_u64(0);
+            let mut rng = ChaCha8Rng::seed_from_u64(0);
 
             let mut builder = MessageBuilder::from_bytes("hello.txt", "hello world\n".as_bytes());
             builder.compression(CompressionAlgorithm::ZLIB);
@@ -2143,7 +2168,7 @@ mod tests {
             builder.sign(&*skey, Password::from("test"), HashAlgorithm::Sha256);
 
             let armored = builder
-                .to_armored_string(rng, ArmorOptions::default())
+                .to_armored_string(&mut rng, ArmorOptions::default())
                 .expect("serialize");
 
             // fs::write("./message-string-signed-rsa.asc", &armored).unwrap();

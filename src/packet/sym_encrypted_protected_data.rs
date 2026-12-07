@@ -2,14 +2,14 @@ use std::io::{self, BufRead, Read};
 
 use byteorder::WriteBytesExt;
 use bytes::Bytes;
-use rand::{CryptoRng, Rng};
+use rand::{CryptoRng, RngExt};
 
 use crate::{
     crypto::{
         aead::{AeadAlgorithm, ChunkSize, StreamEncryptor},
         sym::SymmetricKeyAlgorithm,
     },
-    errors::{ensure_eq, format_err, InvalidInputSnafu, Result},
+    errors::{InvalidInputSnafu, Result, ensure_eq, format_err},
     packet::{GnupgAeadDataConfig, PacketHeader, PacketTrait, SymEncryptedProtectedDataConfig},
     parsing_reader::BufReadParsing,
     ser::Serialize,
@@ -125,8 +125,8 @@ impl SymEncryptedProtectedData {
     }
 
     /// Encrypts the data using the given symmetric key.
-    pub fn encrypt_seipdv1<R: CryptoRng + Rng>(
-        rng: R,
+    pub fn encrypt_seipdv1<R: CryptoRng + ?Sized>(
+        rng: &mut R,
         alg: SymmetricKeyAlgorithm,
         key: &[u8],
         plaintext: &[u8],
@@ -145,8 +145,8 @@ impl SymEncryptedProtectedData {
     }
 
     /// Encrypts the data using the given symmetric key.
-    pub fn encrypt_seipdv2<R: CryptoRng + Rng>(
-        mut rng: R,
+    pub fn encrypt_seipdv2<R: CryptoRng + ?Sized>(
+        rng: &mut R,
         sym_alg: SymmetricKeyAlgorithm,
         aead: AeadAlgorithm,
         chunk_size: ChunkSize,
@@ -392,7 +392,7 @@ impl<R: BufRead> StreamDecryptor<R> {
         Ok(Self::V2(decryptor))
     }
 
-    pub fn into_inner(self) -> R {
+    pub fn into_inner(self) -> io::Result<R> {
         match self {
             Self::V1(r) => r.into_inner(),
             Self::GnupgAead(r) => r.into_inner(),
@@ -400,7 +400,7 @@ impl<R: BufRead> StreamDecryptor<R> {
         }
     }
 
-    pub fn get_ref(&self) -> &R {
+    pub fn get_ref(&self) -> io::Result<&R> {
         match self {
             Self::V1(r) => r.get_ref(),
             Self::GnupgAead(r) => r.get_ref(),
@@ -408,7 +408,7 @@ impl<R: BufRead> StreamDecryptor<R> {
         }
     }
 
-    pub fn get_mut(&mut self) -> &mut R {
+    pub fn get_mut(&mut self) -> io::Result<&mut R> {
         match self {
             Self::V1(r) => r.get_mut(),
             Self::GnupgAead(r) => r.get_mut(),
@@ -421,9 +421,9 @@ impl<R: BufRead> StreamDecryptor<R> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use chacha20::ChaCha8Rng;
     use proptest::{collection::vec, prelude::*};
-    use rand::{RngCore, SeedableRng};
-    use rand_chacha::ChaCha8Rng;
+    use rand::{Rng, SeedableRng};
 
     use super::*;
     use crate::{

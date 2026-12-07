@@ -2,13 +2,13 @@ use std::io::{self, BufRead};
 
 use byteorder::WriteBytesExt;
 use bytes::Bytes;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use zeroize::Zeroizing;
 
 use crate::{
     composed::RawSessionKey,
     crypto::{checksum, public_key::PublicKeyAlgorithm, sym::SymmetricKeyAlgorithm},
-    errors::{bail, ensure_eq, Result},
+    errors::{Result, bail, ensure_eq},
     packet::{PacketHeader, PacketTrait},
     parsing_reader::BufReadParsing,
     ser::Serialize,
@@ -163,11 +163,12 @@ impl PublicKeyEncryptedSessionKey {
     }
 
     /// Encrypts the given session key to `pkey` as a v3 pkesk.
-    pub fn from_session_key_v3<R: CryptoRng + Rng, E: EncryptionKey>(
-        rng: R,
+    pub fn from_session_key_v3<R: CryptoRng + ?Sized, E: EncryptionKey>(
+        rng: &mut R,
         session_key: &RawSessionKey,
         alg: SymmetricKeyAlgorithm,
         enc: &E,
+        anonymous: bool,
     ) -> Result<Self> {
         // RFC 9980 §4.3.1: a v3 PKESK for an ML-KEM composite MUST use AES-128, AES-192 or AES-256.
         #[cfg(feature = "pqc")]
@@ -199,7 +200,11 @@ impl PublicKeyEncryptedSessionKey {
 
         let values = enc.encrypt(rng, &data, EskType::V3_4)?;
 
-        let id = enc.legacy_key_id();
+        let id = if anonymous {
+            KeyId::WILDCARD
+        } else {
+            enc.legacy_key_id()
+        };
         let len = write_len_v3(&id, &values);
         let packet_header =
             PacketHeader::new_fixed(Tag::PublicKeyEncryptedSessionKey, len.try_into()?);
@@ -213,10 +218,11 @@ impl PublicKeyEncryptedSessionKey {
     }
 
     /// Encrypts the given session key to `pkey` as a v6 pkesk.
-    pub fn from_session_key_v6<R: CryptoRng + Rng, E: EncryptionKey>(
-        rng: R,
+    pub fn from_session_key_v6<R: CryptoRng + ?Sized, E: EncryptionKey>(
+        rng: &mut R,
         session_key: &RawSessionKey,
         enc: &E,
+        anonymous: bool,
     ) -> Result<Self> {
         // "An implementation MUST NOT generate ElGamal v6 PKESK packets."
         // (See https://www.rfc-editor.org/rfc/rfc9580.html#section-5.1.4-6)
@@ -228,7 +234,11 @@ impl PublicKeyEncryptedSessionKey {
         let data = Self::prepare_session_key_for_encryption(None, session_key, enc.public_params());
 
         let values = enc.encrypt(rng, &data, EskType::V6)?;
-        let fingerprint = Some(enc.fingerprint());
+        let fingerprint = if anonymous {
+            None
+        } else {
+            Some(enc.fingerprint())
+        };
 
         let len = write_len_v6(&values, &fingerprint);
         let packet_header =
@@ -384,7 +394,12 @@ impl PublicKeyEncryptedSessionKey {
         );
 
         // Strip 0x40 prefix for proxy transformation
-        let public_point_data = &public_point.as_ref()[1..33];
+        let Some(public_point_data) = public_point.as_ref().get(1..33) else {
+            bail!(
+                "Unexpected public point length {} in PKESK",
+                public_point.len()
+            );
+        };
 
         let mut forwarded_point = [0u8; 33];
         forwarded_point[0] = 0x40;
@@ -433,7 +448,7 @@ impl PublicKeyEncryptedSessionKey {
         eb: [u8; 32],
         k: crate::types::ForwardingProxyParameter,
     ) -> Result<[u8; 32]> {
-        use curve25519_dalek::{traits::IsIdentity, MontgomeryPoint, Scalar};
+        use curve25519_dalek::{MontgomeryPoint, Scalar, traits::IsIdentity};
 
         let ephemeral = MontgomeryPoint(eb);
 

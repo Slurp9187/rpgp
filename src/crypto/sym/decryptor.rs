@@ -3,15 +3,18 @@
 //! See <https://www.rfc-editor.org/rfc/rfc9580#name-version-1-symmetrically-enc>
 //! and <https://www.rfc-editor.org/rfc/rfc9580#name-symmetrically-encrypted-dat>
 
-use std::io::{self, BufRead, Read};
+use std::{
+    borrow::BorrowMut,
+    io::{self, BufRead, Read},
+};
 
 use aes::{Aes128, Aes192, Aes256};
 use blowfish::Blowfish;
 use bytes::{Buf, BytesMut};
 use camellia::{Camellia128, Camellia192, Camellia256};
 use cast5::Cast5;
-use cfb_mode::{cipher::KeyIvInit, BufDecryptor};
-use cipher::{BlockCipher, BlockDecrypt, BlockEncryptMut, BlockSizeUser};
+use cfb_mode::{BufDecryptor, cipher::KeyIvInit};
+use cipher::{BlockCipherEncrypt, BlockSizeUser};
 use des::TdesEde3;
 use idea::Idea;
 use log::debug;
@@ -22,7 +25,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     crypto::sym::SymmetricKeyAlgorithm,
-    errors::{bail, Error, Result},
+    errors::{Error, Result, bail},
     parsing_reader::BufReadParsing,
     types::Seipdv1ReadMode,
     util::{fill_buffer, fill_buffer_bytes},
@@ -183,7 +186,7 @@ where
         }
     }
 
-    pub fn into_inner(self) -> R {
+    pub fn into_inner(self) -> io::Result<R> {
         match self {
             Self::Idea(i) => i.into_inner(),
             Self::TripleDes(i) => i.into_inner(),
@@ -199,7 +202,7 @@ where
         }
     }
 
-    pub fn get_ref(&self) -> &R {
+    pub fn get_ref(&self) -> io::Result<&R> {
         match self {
             Self::Idea(i) => i.get_ref(),
             Self::TripleDes(i) => i.get_ref(),
@@ -215,7 +218,7 @@ where
         }
     }
 
-    pub fn get_mut(&mut self) -> &mut R {
+    pub fn get_mut(&mut self) -> io::Result<&mut R> {
         match self {
             Self::Idea(i) => i.get_mut(),
             Self::TripleDes(i) => i.get_mut(),
@@ -291,7 +294,7 @@ pub enum MaybeProtected {
 #[derive(derive_more::Debug)]
 pub enum StreamDecryptorInner<M, R>
 where
-    M: BlockDecrypt + BlockEncryptMut + BlockCipher,
+    M: BlockCipherEncrypt,
     BufDecryptor<M>: KeyIvInit,
     R: BufRead,
 {
@@ -324,7 +327,7 @@ where
 
 impl<M, R> StreamDecryptorInner<M, R>
 where
-    M: BlockDecrypt + BlockEncryptMut + BlockCipher,
+    M: BlockCipherEncrypt,
     BufDecryptor<M>: KeyIvInit,
     R: BufRead,
 {
@@ -371,30 +374,30 @@ where
         })
     }
 
-    fn into_inner(self) -> R {
+    fn into_inner(self) -> io::Result<R> {
         match self {
-            Self::Prefix { source, .. } => source,
-            Self::Data { source, .. } => source,
-            Self::Done { source, .. } => source,
-            Self::Error => panic!("error state"),
+            Self::Prefix { source, .. } => Ok(source),
+            Self::Data { source, .. } => Ok(source),
+            Self::Done { source, .. } => Ok(source),
+            Self::Error => Err(io::Error::other("StreamDecryptorInner errored")),
         }
     }
 
-    fn get_ref(&self) -> &R {
+    fn get_ref(&self) -> io::Result<&R> {
         match self {
-            Self::Prefix { source, .. } => source,
-            Self::Data { source, .. } => source,
-            Self::Done { source, .. } => source,
-            Self::Error => panic!("error state"),
+            Self::Prefix { source, .. } => Ok(source),
+            Self::Data { source, .. } => Ok(source),
+            Self::Done { source, .. } => Ok(source),
+            Self::Error => Err(io::Error::other("StreamDecryptorInner errored")),
         }
     }
 
-    fn get_mut(&mut self) -> &mut R {
+    fn get_mut(&mut self) -> io::Result<&mut R> {
         match self {
-            Self::Prefix { source, .. } => source,
-            Self::Data { source, .. } => source,
-            Self::Done { source, .. } => source,
-            Self::Error => panic!("error state"),
+            Self::Prefix { source, .. } => Ok(source),
+            Self::Data { source, .. } => Ok(source),
+            Self::Done { source, .. } => Ok(source),
+            Self::Error => Err(io::Error::other("StreamDecryptorInner errored")),
         }
     }
 
@@ -440,16 +443,19 @@ where
                     ));
                 }
 
-                match protected {
-                    MaybeProtected::Unprotected { ref key } => {
+                match protected.borrow_mut() {
+                    MaybeProtected::Unprotected { key } => {
                         // legacy resyncing
-                        let encrypted_prefix = prefix[2..].to_vec();
+                        let encrypted_prefix = prefix
+                            .get(2..)
+                            .ok_or_else(|| io::Error::other("prefix is too short"))?
+                            .to_vec();
                         decryptor.decrypt(&mut prefix);
                         decryptor = BufDecryptor::<M>::new_from_slices(key, &encrypted_prefix)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                     }
-                    MaybeProtected::ProtectedStreaming { ref mut hasher, .. }
-                    | MaybeProtected::ProtectedCheckFirst { ref mut hasher, .. } => {
+                    MaybeProtected::ProtectedStreaming { hasher, .. }
+                    | MaybeProtected::ProtectedCheckFirst { hasher, .. } => {
                         decryptor.decrypt(&mut prefix);
                         hasher.update(&prefix);
                     }
@@ -534,11 +540,14 @@ where
             }
         };
 
-        decryptor.decrypt(&mut buffer[current_len..]);
+        let new_data = buffer
+            .get_mut(current_len..)
+            .ok_or_else(|| io::Error::other("buffer shrank while filling"))?;
+        decryptor.decrypt(new_data);
 
         match protected {
-            MaybeProtected::ProtectedCheckFirst { ref mut hasher, .. }
-            | MaybeProtected::ProtectedStreaming { ref mut hasher, .. } => {
+            MaybeProtected::ProtectedCheckFirst { hasher, .. }
+            | MaybeProtected::ProtectedStreaming { hasher, .. } => {
                 // For any valid input, the buffer must contain at least MDC_LEN bytes here
                 if buffer.remaining() < MDC_LEN {
                     return Err(io::Error::other(Error::MdcError));
@@ -547,8 +556,8 @@ where
                 let start = *data_available;
                 debug_assert!(buffer.len() >= MDC_LEN);
                 let end = buffer.len() - MDC_LEN;
-                if start < end {
-                    hasher.update(&buffer[start..end]);
+                if let Some(data) = buffer.get(start..end) {
+                    hasher.update(data);
 
                     if !is_last_read {
                         *data_available += end - start;
@@ -587,13 +596,16 @@ where
                         // MDC is: 1 byte packet tag, 1 byte length prefix and 20 bytes SHA1 hash.
                         let msg_mdc = buffer.split_off(buffer.len() - MDC_LEN);
 
-                        hasher.update(&msg_mdc[..2]);
+                        let Some((header, msg_hash)) = msg_mdc.split_first_chunk::<2>() else {
+                            return Err(io::Error::other(Error::MdcError));
+                        };
+                        hasher.update(header);
                         let hash: [u8; 20] = hasher.finalize().into();
 
                         // Constant-time comparison of MDC from message against expected values
-                        let mdc_ok = msg_mdc[0].ct_eq(&0xD3) // MDC tag
-                            & msg_mdc[1].ct_eq(&0x14) // MDC length
-                            & msg_mdc[2..].ct_eq(hash.as_slice());
+                        let mdc_ok = header[0].ct_eq(&0xD3) // MDC tag
+                            & header[1].ct_eq(&0x14) // MDC length
+                            & msg_hash.ct_eq(hash.as_slice());
                         if bool::from(!mdc_ok) {
                             return Err(io::Error::other(Error::MdcError));
                         }
@@ -614,7 +626,7 @@ where
 
 impl<M, R> BufRead for StreamDecryptorInner<M, R>
 where
-    M: BlockDecrypt + BlockEncryptMut + BlockCipher,
+    M: BlockCipherEncrypt,
     BufDecryptor<M>: KeyIvInit,
     R: BufRead,
 {
@@ -626,7 +638,9 @@ where
                 buffer,
                 data_available,
                 ..
-            } => Ok(&buffer[..*data_available]),
+            } => buffer
+                .get(..*data_available)
+                .ok_or_else(|| io::Error::other("available data exceeds the buffer")),
             Self::Done { buffer, .. } => Ok(&buffer[..]),
             Self::Error => unreachable!("error state "),
         }
@@ -653,7 +667,7 @@ where
 
 impl<M, R> Read for StreamDecryptorInner<M, R>
 where
-    M: BlockDecrypt + BlockEncryptMut + BlockCipher,
+    M: BlockCipherEncrypt,
     BufDecryptor<M>: KeyIvInit,
     R: BufRead,
 {
@@ -666,16 +680,11 @@ where
                 data_available,
                 ..
             } => {
-                let to_write = (*data_available).min(buf.len());
-                buffer.copy_to_slice(&mut buf[..to_write]);
+                let to_write = buffer.take(*data_available).reader().read(buf)?;
                 *data_available -= to_write;
                 Ok(to_write)
             }
-            Self::Done { buffer, .. } => {
-                let to_write = buffer.remaining().min(buf.len());
-                buffer.copy_to_slice(&mut buf[..to_write]);
-                Ok(to_write)
-            }
+            Self::Done { buffer, .. } => buffer.reader().read(buf),
             Self::Error => unreachable!("error state"),
         }
     }
@@ -693,7 +702,10 @@ where
                     ..
                 } => {
                     let to_write = *data_available;
-                    buf.extend_from_slice(&buffer[..to_write]);
+                    let data = buffer
+                        .get(..to_write)
+                        .ok_or_else(|| io::Error::other("available data exceeds the buffer"))?;
+                    buf.extend_from_slice(data);
                     buffer.advance(to_write);
                     *data_available -= to_write;
                     read += to_write;
@@ -717,7 +729,7 @@ mod debug_tests {
     use zeroize::Zeroizing;
 
     use super::MaybeProtected;
-    use crate::debug_redaction_tests::{assert_redacted, SECRET};
+    use crate::debug_redaction_tests::{SECRET, assert_redacted};
 
     #[test]
     fn sed_session_key_is_redacted() {

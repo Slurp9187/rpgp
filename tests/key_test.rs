@@ -8,7 +8,7 @@ extern crate smallvec;
 use std::{fs::File, io::Read, path::Path};
 
 use buffer_redux::BufReader;
-use num_traits::ToPrimitive;
+use chacha20::ChaCha20Rng;
 use pgp::{
     armor,
     composed::{
@@ -32,7 +32,6 @@ use pgp::{
     },
 };
 use rand::SeedableRng;
-use rand_chacha::ChaChaRng;
 use rsa::traits::PublicKeyParts;
 use testresult::TestResult;
 
@@ -53,7 +52,8 @@ fn get_test_key(name: &str) -> File {
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 struct DumpResult {
     valid_count: usize,
-    err_count: usize,
+    parse_err_count: usize,
+    verify_err_count: usize,
     unimpl_count: usize,
     total_count: usize,
 }
@@ -74,7 +74,7 @@ fn test_parse_dump(i: usize, expected: DumpResult) {
             Ok(ref key) => key,
             Err(err) => {
                 warn!("parsing failed: {i}:{j}: {err:?}");
-                actual.err_count += 1;
+                actual.parse_err_count += 1;
                 continue;
             }
         };
@@ -94,7 +94,7 @@ fn test_parse_dump(i: usize, expected: DumpResult) {
                         hex::encode(key.legacy_key_id()),
                         err
                     );
-                    actual.err_count += 1;
+                    actual.verify_err_count += 1;
                 }
             }
             continue;
@@ -117,7 +117,7 @@ fn test_parse_dump(i: usize, expected: DumpResult) {
                     j,
                     hex::encode(key.legacy_key_id())
                 );
-                actual.err_count += 1;
+                actual.parse_err_count += 1;
                 continue;
             }
 
@@ -134,7 +134,7 @@ fn test_parse_dump(i: usize, expected: DumpResult) {
 }
 
 macro_rules! parse_dumps {
-    ( $( ($name:ident, $num:expr, $count:expr, $unimpl:expr, $err:expr, $total:expr), )* ) => {
+    ( $( ($name:ident, $num:expr, $count:expr, $unimpl:expr, $parse_err:expr, $verify_err:expr, $total:expr), )* ) => {
         $(
             #[test]
             #[ignore]
@@ -142,7 +142,8 @@ macro_rules! parse_dumps {
                 test_parse_dump($num, DumpResult {
                     valid_count: $count,
                     unimpl_count: $unimpl,
-                    err_count: $err,
+                    parse_err_count: $parse_err,
+                    verify_err_count: $verify_err,
                     total_count: $total,
                 });
             }
@@ -154,98 +155,108 @@ parse_dumps!(
     (
         test_parse_dumps_0,
         0,
-        17_711,
+        17_606,
         // Hash::Other(4)
         0,
-        3282,
+        25,
+        3362,
         20_993
     ),
     (
         test_parse_dumps_1,
         1,
-        17_561,
+        17_454,
         // - Hash::Other(4)
         // - Elgamal verify
         6,
-        3429,
+        14,
+        3522,
         20_996
     ),
     (
         test_parse_dumps_2,
         2,
-        17_586,
+        17_481,
         // - Hash::Other(4)
         // - Hash::Other(5)
         // - Elgamal verify
         3,
-        3402,
+        23,
+        3484,
         20_991
     ),
     (
         test_parse_dumps_3,
         3,
-        17_662,
+        17_560,
         // - Hash::Other(4)
         // - Elgamal verify
         5,
-        3331,
+        13,
+        3420,
         20_998
     ),
     (
         test_parse_dumps_4,
         4,
-        17_604,
+        17_498,
         // - Elgamal verify - gets hidden?
         2,
-        3386,
+        8,
+        3484,
         20_992
     ),
     (
         test_parse_dumps_5,
         5,
-        17_631,
+        17_531,
         // - Hash::Other(4)
         // - Elgamal verify
         7,
-        3364,
+        22,
+        3442,
         21_002
     ),
     (
         test_parse_dumps_6,
         6,
-        17_696,
+        17_587,
         // - Elgamal verify
         1,
-        3300,
+        16,
+        3393,
         20_997
     ),
     (
         test_parse_dumps_7,
         7,
-        17_716,
+        17_608,
         // - Elgamal verify
         3,
-        3287,
+        17,
+        3378,
         21_006
     ),
     (
         test_parse_dumps_8,
         8,
-        17_718,
+        17_617,
         // - Hash::Other(5)
         // - Elgamal verify
         5,
-        3278,
+        12,
+        3367,
         21_001
     ),
     (
         test_parse_dumps_9,
         9,
-        17_566,
+        17_467,
         // - Hash::Other(5)
         // - Elgamal verify
         2,
-        3441,
+        21,
+        3519,
         21_009
     ),
 );
@@ -345,7 +356,7 @@ fn test_parse_details() {
     match pk.public_params() {
         PublicParams::RSA(public_params) => {
             assert_eq!(Mpi::from(public_params.key.n().clone()), primary_n);
-            assert_eq!(public_params.key.e().to_u64().unwrap(), 0x0001_0001);
+            assert_eq!(public_params.key.e(), &rsa::BoxedUint::from(0x0001_0001u64));
         }
         _ => panic!("wrong public params: {:?}", pk.public_params()),
     }
@@ -555,8 +566,8 @@ fn test_parse_details() {
     assert_eq!(key.details.users[1], u2);
     assert_eq!(key.details.user_attributes.len(), 1);
     let ua = &key.details.user_attributes[0];
-    match ua.attr {
-        UserAttribute::Image { ref data, .. } => {
+    match &ua.attr {
+        UserAttribute::Image { data, .. } => {
             assert_eq!(data.len(), 1156);
         }
         _ => panic!("not here"),
@@ -649,9 +660,9 @@ fn encrypted_private_key() {
 
     let pp = key.primary_key.secret_params().clone();
 
-    match pp {
+    match &pp {
         SecretParams::Plain(_) => panic!("should be encrypted"),
-        SecretParams::Encrypted(ref pp) => {
+        SecretParams::Encrypted(pp) => {
             let S2kParams::Cfb { sym_alg, s2k, iv } = pp.string_to_key_params() else {
                 panic!("unexpected s2k param: {pp:?}");
             };
@@ -683,7 +694,7 @@ fn encrypted_private_key() {
             info!("{k:?}");
             match k {
                 PlainSecretParams::RSA(k) => {
-                    let (d, p, q, _u) = k.to_bytes();
+                    let (d, p, q, _u) = k.to_bytes().unwrap();
                     assert_eq!(hex::encode_upper(&d), "33DE47E3421E1442CE9BFA9FA1ACC68D657594604FA7719CC91817F78D604B0DA38CD206D9D571621C589E3DF19CA2BB0C5F045EAC2C25AEB2BCE0D00E2E29538F8239F8A499EAF872497809E524A9EDA88E7ECEE78DF722E33DD62C9E204FE0F90DCF6F4247D1F7C8CE3BB3F0A4BAB23CFD95D41BC8A39C22C99D5BC38BC51D");
                     assert_eq!(hex::encode_upper(&p), "C62B8CD033331BFF171188C483B5B87E41A84415A004A83A4109014A671A5A3DA0A467CDB786F0BB75354245DA0DFFF53B6E25A44E28CBFF8CC1AC58A968AF57");
                     assert_eq!(hex::encode_upper(&q), "C831D89F49E642383C115413B2CB5F6EC09012B50C1E8596877E8F7B88C82C8F14FC354C21B6032BEF78B3C5EC92E434BEB2436B12C7C9FEDEFD866678DBED77");
@@ -963,7 +974,7 @@ openpgp_key!(
 openpgp_key!(
     key_openpgp_samplekeys_ecc_sample_2_sec,
     "samplekeys/ecc-sample-2-sec.asc",
-    true,
+    false, // no self-signatures
     false, // unsigned subkey & userid
     "ecc"
 );
@@ -1090,7 +1101,7 @@ fn private_ecc1_verify() {
     );
     sk.unlock(&"ecc".into(), |_pub_params, k| {
         match k {
-            PlainSecretParams::ECDSA(ref inner_key) => {
+            PlainSecretParams::ECDSA(inner_key) => {
                 assert!(matches!(inner_key, ECDSASecretKey::P256(_)));
             }
             _ => panic!("invalid key"),
@@ -1108,7 +1119,7 @@ fn private_ecc1_verify() {
 fn private_ecc2_verify() {
     let f = read_file("./tests/openpgp/samplekeys/ecc-sample-2-sec.asc");
     let (sk, _headers) = SignedSecretKey::from_armor_single(f).expect("failed to parse key");
-    sk.verify_bindings().expect("invalid key");
+    sk.verify_bindings().expect_err("no self-signatures");
     assert_eq!(sk.secret_subkeys.len(), 0);
     assert_eq!(
         hex::encode(sk.legacy_key_id()).to_uppercase(),
@@ -1116,7 +1127,7 @@ fn private_ecc2_verify() {
     );
     sk.unlock(&"ecc".into(), |_pub_params, k| {
         match k {
-            PlainSecretParams::ECDSA(ref inner_key) => {
+            PlainSecretParams::ECDSA(inner_key) => {
                 assert!(matches!(inner_key, ECDSASecretKey::P384(_)));
             }
             _ => panic!("invalid key"),
@@ -1145,7 +1156,7 @@ fn private_ecc3_verify() {
     );
     sk.unlock(&"ecc".into(), |_pub_params, k| {
         match k {
-            PlainSecretParams::ECDSA(ref inner_key) => {
+            PlainSecretParams::ECDSA(inner_key) => {
                 assert!(matches!(inner_key, ECDSASecretKey::Secp256k1(_)));
             }
             _ => panic!("invalid key"),
@@ -1287,7 +1298,7 @@ fn test_invalid() {
 fn test_locked_key() {
     let p = Path::new("./tests/key-with-password-123.asc");
     let mut file = read_file(p.to_path_buf());
-    let mut rng = ChaChaRng::from_seed([0u8; 32]);
+    let mut rng = ChaCha20Rng::from_seed([0u8; 32]);
 
     let mut buf = vec![];
     file.read_to_end(&mut buf).unwrap();
@@ -1510,7 +1521,7 @@ fn test_short_ed25519() -> TestResult {
     })?;
 
     let sig = DetachedSignature::sign_binary_data(
-        rand::thread_rng(),
+        &mut rand::rng(),
         &pkey.primary_key,
         &Password::empty(),
         HashAlgorithm::Sha256,
@@ -1543,10 +1554,13 @@ fn test_non_standard_rsa_modulus() -> TestResult {
     };
 
     // 257 in big-endian bytes
-    assert_eq!(public.key.e().to_bytes_be(), [1, 1]);
+    assert_eq!(
+        public.key.e().to_be_bytes_trimmed_vartime(),
+        vec![1, 1].into_boxed_slice()
+    );
 
     let sig = DetachedSignature::sign_binary_data(
-        rand::thread_rng(),
+        &mut rand::rng(),
         &pkey.primary_key,
         &Password::empty(),
         HashAlgorithm::Sha256,
@@ -1907,6 +1921,44 @@ fn test_non_canonical_mpi_in_backsig() -> TestResult {
         assert_eq!(serialized, original);
         assert_eq!(SignedPublicKey::from_bytes(&*serialized)?, key);
     }
+
+    Ok(())
+}
+
+#[test]
+fn test_unlock_legacycfb_aes256() -> TestResult {
+    let (key, _) = SignedSecretKey::from_armor_file("tests/s2k/legacy_cfb_aes256.asc")?;
+
+    let res = key
+        .primary_key
+        .unlock(&Password::from("wrong"), |_, _| Ok(()));
+
+    assert!(res.is_err());
+
+    let res = key
+        .primary_key
+        .unlock(&Password::from("password"), |_, _| Ok(()))?;
+
+    assert!(res.is_ok());
+
+    Ok(())
+}
+
+#[test]
+fn test_unlock_malleablecfb() -> TestResult {
+    let (key, _) = SignedSecretKey::from_armor_file("tests/s2k/malleable_cfb.asc")?;
+
+    let res = key
+        .primary_key
+        .unlock(&Password::from("wrong"), |_, _| Ok(()));
+
+    assert!(res.is_err());
+
+    let res = key
+        .primary_key
+        .unlock(&Password::from("password"), |_, _| Ok(()))?;
+
+    assert!(res.is_ok());
 
     Ok(())
 }

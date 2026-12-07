@@ -17,12 +17,12 @@ use crate::{
         public_key::PublicKeyAlgorithm,
         sym::SymmetricKeyAlgorithm,
     },
-    errors::{bail, ensure, ensure_eq, unimplemented_err, unsupported_err, Result},
+    errors::{Result, bail, ensure, ensure_eq, unimplemented_err, unsupported_err},
     line_writer::LineBreak,
     normalize_lines::NormalizedReader,
     packet::{
-        signature::SignatureConfig, PacketHeader, PacketTrait, SignatureVersionSpecific, Subpacket,
-        SubpacketData,
+        PacketHeader, PacketTrait, SignatureVersionSpecific, Subpacket, SubpacketData,
+        signature::SignatureConfig,
     },
     parsing::BufParsing,
     parsing_reader::BufReadParsing,
@@ -408,8 +408,8 @@ impl Signature {
     /// Version 6 signatures and version 6 keys are strongly linked:
     /// - only a v6 key may produce a v6 signature
     /// - a v6 key may only produce v6 signatures
-    fn check_signature_key_version_alignment(
-        key: &impl KeyDetails,
+    pub(crate) fn check_signature_key_version_alignment<K: KeyDetails + ?Sized>(
+        key: &K,
         config: &SignatureConfig,
     ) -> Result<()> {
         // Every signature made by a version 6 key MUST be a version 6 signature.
@@ -476,7 +476,7 @@ impl Signature {
         Ok(())
     }
 
-    /// Verify this signature.
+    /// Verify this data signature.
     pub fn verify<R>(&self, key: &impl VerifyingKey, data: R) -> Result<()>
     where
         R: Read,
@@ -489,6 +489,11 @@ impl Signature {
         else {
             unsupported_err!("signature version {:?}", self.version());
         };
+
+        ensure!(
+            [SignatureType::Binary, SignatureType::Text].contains(&config.typ),
+            format!("verify: unacceptable signature type {:?}", config.typ)
+        );
 
         Self::check_signature_key_version_alignment(&key, config)?;
         Self::check_signature_hash_strength(config)?;
@@ -540,7 +545,7 @@ impl Signature {
         // high 16 bits in the signature packet, even though RFC 9580 doesn't strictly require this)
         ensure_eq!(
             signed_hash_value,
-            &hash[0..2],
+            hash.get(0..2).unwrap_or_default(),
             "signature: invalid signed hash value"
         );
 
@@ -663,7 +668,7 @@ impl Signature {
         let hash = &hasher.finalize()[..];
         ensure_eq!(
             signed_hash_value,
-            &hash[0..2],
+            hash.get(0..2).unwrap_or_default(),
             "certification: invalid signed hash value"
         );
 
@@ -720,7 +725,7 @@ impl Signature {
         let hash = &hasher.finalize()[..];
         ensure_eq!(
             signed_hash_value,
-            &hash[0..2],
+            hash.get(0..2).unwrap_or_default(),
             "subkey binding: invalid signed hash value"
         );
 
@@ -773,7 +778,7 @@ impl Signature {
         let hash = &hasher.finalize()[..];
         ensure_eq!(
             signed_hash_value,
-            &hash[0..2],
+            hash.get(0..2).unwrap_or_default(),
             "key binding: invalid signed hash value"
         );
 
@@ -839,7 +844,7 @@ impl Signature {
         let hash = &hasher.finalize()[..];
         ensure_eq!(
             signed_hash_value,
-            &hash[0..2],
+            hash.get(0..2).unwrap_or_default(),
             "key: invalid signed hash value"
         );
 
@@ -863,7 +868,7 @@ impl Signature {
     /// representation, but is semantically equivalent to `None`.)
     pub fn key_expiration_time(&self) -> Option<Duration> {
         self.config().and_then(|h| {
-            h.hashed_subpackets().find_map(|p| match &p.data {
+            h.hashed_subpackets().rev().find_map(|p| match &p.data {
                 SubpacketData::KeyExpirationTime(d) => Some(*d),
                 _ => None,
             })
@@ -872,7 +877,7 @@ impl Signature {
 
     pub fn signature_expiration_time(&self) -> Option<Duration> {
         self.config().and_then(|h| {
-            h.hashed_subpackets().find_map(|p| match &p.data {
+            h.hashed_subpackets().rev().find_map(|p| match &p.data {
                 SubpacketData::SignatureExpirationTime(d) => Some(*d),
                 _ => None,
             })
@@ -1460,7 +1465,7 @@ impl Serialize for KeyFlags {
 ///
 /// Ref <https://www.rfc-editor.org/rfc/rfc9580.html#name-key-flags>
 #[bitfield(u16, order = lsb)]
-#[derive(PartialEq, Eq, Copy, Clone)]
+#[derive(PartialEq, Eq)]
 pub struct KnownKeyFlags {
     #[bits(1)]
     certify: bool,
@@ -1528,14 +1533,14 @@ impl Default for Features {
 
 impl From<&[u8]> for Features {
     fn from(value: &[u8]) -> Self {
-        match value.len() {
-            0 => Self {
+        match value.split_first() {
+            None => Self {
                 first: None,
                 rest: vec![],
             },
-            _ => Self {
-                first: Some(KnownFeatures(value[0])),
-                rest: value[1..].to_vec(),
+            Some((&first, rest)) => Self {
+                first: Some(KnownFeatures(first)),
+                rest: rest.to_vec(),
             },
         }
     }
@@ -1623,7 +1628,7 @@ impl Serialize for Features {
 ///
 /// Ref <https://www.rfc-editor.org/rfc/rfc9580.html#name-features>
 #[bitfield(u8)]
-#[derive(PartialEq, Eq, Copy, Clone)]
+#[derive(PartialEq, Eq)]
 pub struct KnownFeatures {
     /// Support for "Version 1 Symmetrically Encrypted and Integrity Protected Data packet"
     #[bits(1)]
@@ -2061,8 +2066,8 @@ pwsJtT3sJB2q5NoA
 /// whatever the primary key's algorithm; a receiver treats one as invalid.
 #[cfg(all(test, feature = "pqc"))]
 mod pqc_subkey_binding_tests {
+    use chacha20::ChaCha8Rng;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
     use smallvec::smallvec;
 
     use super::*;
@@ -2093,7 +2098,7 @@ mod pqc_subkey_binding_tests {
             )
             .build()
             .unwrap()
-            .generate(ChaCha8Rng::seed_from_u64(1))
+            .generate(&mut ChaCha8Rng::seed_from_u64(1))
             .unwrap()
     }
 

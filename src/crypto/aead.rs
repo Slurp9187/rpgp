@@ -1,14 +1,14 @@
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{
-    aead::{consts::U12, AeadInPlace, KeyInit},
     Aes128Gcm, Aes256Gcm, AesGcm, Key as GcmKey, Nonce as GcmNonce,
+    aead::{AeadInOut, KeyInit, consts::U12},
 };
 use bytes::BytesMut;
-use eax::{Eax, Key as EaxKey, Nonce as EaxNonce};
-use generic_array::{
+use cipher::{
+    array::Array,
     typenum::{U15, U16},
-    GenericArray,
 };
+use eax::{Eax, Key as EaxKey, Nonce as EaxNonce};
 use num_enum::{FromPrimitive, IntoPrimitive, TryFromPrimitive};
 use ocb3::{Nonce as Ocb3Nonce, Ocb3};
 use sha2::Sha256;
@@ -44,6 +44,8 @@ pub enum Error {
     Decrypt { alg: AeadAlgorithm },
     #[snafu(display("encryption failed: {:?}", alg))]
     Encrypt { alg: AeadAlgorithm },
+    #[snafu(display("invalid nonce size"))]
+    InvalidNonce,
 }
 
 /// Available AEAD algorithms.
@@ -76,22 +78,22 @@ pub enum AeadAlgorithm {
 
 impl AeadAlgorithm {
     /// Nonce size used for this AEAD algorithm.
-    pub fn nonce_size(&self) -> usize {
+    pub fn nonce_size(&self) -> Option<usize> {
         match self {
-            Self::Eax => 16,
-            Self::Ocb => 15,
-            Self::Gcm => 12,
-            _ => 0,
+            Self::Eax => Some(16),
+            Self::Ocb => Some(15),
+            Self::Gcm => Some(12),
+            _ => None,
         }
     }
 
     /// Size of the IV.
-    pub fn iv_size(&self) -> usize {
+    pub fn iv_size(&self) -> Option<usize> {
         match self {
-            Self::Eax => 16,
-            Self::Ocb => 15,
-            Self::Gcm => 12,
-            _ => 0,
+            Self::Eax => Some(16),
+            Self::Ocb => Some(15),
+            Self::Gcm => Some(12),
+            _ => None,
         }
     }
 
@@ -114,60 +116,67 @@ impl AeadAlgorithm {
         associated_data: &[u8],
         buffer: &mut BytesMut,
     ) -> Result<(), Error> {
+        let key = key.get(..sym_algorithm.key_size()).ok_or_else(|| {
+            InvalidSessionKeySnafu {
+                alg: *sym_algorithm,
+                session_key_size: key.len(),
+            }
+            .build()
+        })?;
         let res = match (sym_algorithm, self) {
             (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Gcm) => {
-                let key = GcmKey::<Aes128Gcm>::from_slice(&key[..16]);
-                let cipher = Aes128Gcm::new(key);
-                let nonce = GcmNonce::from_slice(nonce);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = GcmKey::<Aes128Gcm>::try_from(key).expect("Invariant violation");
+                let cipher = Aes128Gcm::new(&key);
+                let nonce = GcmNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES192, AeadAlgorithm::Gcm) => {
-                let key = GcmKey::<Aes192Gcm>::from_slice(&key[..24]);
-                let cipher = Aes192Gcm::new(key);
-                let nonce = GcmNonce::from_slice(nonce);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = GcmKey::<Aes192Gcm>::try_from(key).expect("Invariant violation");
+                let cipher = Aes192Gcm::new(&key);
+                let nonce = GcmNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Gcm) => {
-                let key = GcmKey::<Aes256Gcm>::from_slice(&key[..32]);
-                let cipher = Aes256Gcm::new(key);
-                let nonce = GcmNonce::from_slice(nonce);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = GcmKey::<Aes256Gcm>::try_from(key).expect("Invariant violation");
+                let cipher = Aes256Gcm::new(&key);
+                let nonce = GcmNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Eax) => {
-                let key = EaxKey::<Aes128>::from_slice(&key[..16]);
-                let cipher = Eax::<Aes128>::new(key);
-                let nonce = EaxNonce::from_slice(nonce);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = EaxKey::<Aes128>::try_from(key).expect("Invariant violation");
+                let cipher = Eax::<Aes128>::new(&key);
+                let nonce = EaxNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES192, AeadAlgorithm::Eax) => {
-                let key = EaxKey::<Aes192>::from_slice(&key[..24]);
-                let cipher = Eax::<Aes192>::new(key);
-                let nonce = EaxNonce::from_slice(nonce);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = EaxKey::<Aes192>::try_from(key).expect("Invariant violation");
+                let cipher = Eax::<Aes192>::new(&key);
+                let nonce = EaxNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Eax) => {
-                let key = EaxKey::<Aes256>::from_slice(&key[..32]);
-                let cipher = Eax::<Aes256>::new(key);
-                let nonce = EaxNonce::from_slice(nonce);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = EaxKey::<Aes256>::try_from(key).expect("Invariant violation");
+                let cipher = Eax::<Aes256>::new(&key);
+                let nonce = EaxNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Ocb) => {
-                let key = GenericArray::from_slice(&key[..16]);
-                let nonce = Ocb3Nonce::from_slice(nonce);
-                let cipher = Aes128Ocb3::new(key);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = Array::try_from(key).expect("Invariant violation");
+                let nonce = Ocb3Nonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                let cipher = Aes128Ocb3::new(&key);
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES192, AeadAlgorithm::Ocb) => {
-                let key = GenericArray::from_slice(&key[..24]);
-                let nonce = Ocb3Nonce::from_slice(nonce);
-                let cipher = Aes192Ocb3::new(key);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = Array::try_from(key).expect("Invariant violation");
+                let nonce = Ocb3Nonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                let cipher = Aes192Ocb3::new(&key);
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb) => {
-                let key = GenericArray::from_slice(&key[..32]);
-                let nonce = Ocb3Nonce::from_slice(nonce);
-                let cipher = Aes256Ocb3::new(key);
-                cipher.decrypt_in_place(nonce, associated_data, buffer)
+                let key = Array::try_from(key).expect("Invariant violation");
+                let nonce = Ocb3Nonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                let cipher = Aes256Ocb3::new(&key);
+                cipher.decrypt_in_place(&nonce, associated_data, buffer)
             }
             _ => {
                 return Err(UnsupporedAlgorithmSnafu { alg: *self }.build());
@@ -185,60 +194,67 @@ impl AeadAlgorithm {
         associated_data: &[u8],
         buffer: &mut BytesMut,
     ) -> Result<(), Error> {
+        let key = key.get(..sym_algorithm.key_size()).ok_or_else(|| {
+            InvalidSessionKeySnafu {
+                alg: *sym_algorithm,
+                session_key_size: key.len(),
+            }
+            .build()
+        })?;
         let res = match (sym_algorithm, self) {
             (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Gcm) => {
-                let key = GcmKey::<Aes128Gcm>::from_slice(&key[..16]);
-                let cipher = Aes128Gcm::new(key);
-                let nonce = GcmNonce::from_slice(nonce);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = GcmKey::<Aes128Gcm>::try_from(key).expect("Invariant violation");
+                let cipher = Aes128Gcm::new(&key);
+                let nonce = GcmNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES192, AeadAlgorithm::Gcm) => {
-                let key = GcmKey::<Aes192Gcm>::from_slice(&key[..24]);
-                let cipher = Aes192Gcm::new(key);
-                let nonce = GcmNonce::from_slice(nonce);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = GcmKey::<Aes192Gcm>::try_from(key).expect("Invariant violation");
+                let cipher = Aes192Gcm::new(&key);
+                let nonce = GcmNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Gcm) => {
-                let key = GcmKey::<Aes256Gcm>::from_slice(&key[..32]);
-                let cipher = Aes256Gcm::new(key);
-                let nonce = GcmNonce::from_slice(nonce);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = GcmKey::<Aes256Gcm>::try_from(key).expect("Invariant violation");
+                let cipher = Aes256Gcm::new(&key);
+                let nonce = GcmNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Eax) => {
-                let key = EaxKey::<Aes128>::from_slice(&key[..16]);
-                let cipher = Eax::<Aes128>::new(key);
-                let nonce = EaxNonce::from_slice(nonce);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = EaxKey::<Aes128>::try_from(key).expect("Invariant violation");
+                let cipher = Eax::<Aes128>::new(&key);
+                let nonce = EaxNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES192, AeadAlgorithm::Eax) => {
-                let key = EaxKey::<Aes192>::from_slice(&key[..24]);
-                let cipher = Eax::<Aes192>::new(key);
-                let nonce = EaxNonce::from_slice(nonce);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = EaxKey::<Aes192>::try_from(key).expect("Invariant violation");
+                let cipher = Eax::<Aes192>::new(&key);
+                let nonce = EaxNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Eax) => {
-                let key = EaxKey::<Aes256>::from_slice(&key[..32]);
-                let cipher = Eax::<Aes256>::new(key);
-                let nonce = EaxNonce::from_slice(nonce);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = EaxKey::<Aes256>::try_from(key).expect("Invariant violation");
+                let cipher = Eax::<Aes256>::new(&key);
+                let nonce = EaxNonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES128, AeadAlgorithm::Ocb) => {
-                let key = GenericArray::from_slice(&key[..16]);
-                let nonce = Ocb3Nonce::from_slice(nonce);
-                let cipher = Aes128Ocb3::new(key);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = Array::try_from(key).expect("Invariant violation");
+                let nonce = Ocb3Nonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                let cipher = Aes128Ocb3::new(&key);
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES192, AeadAlgorithm::Ocb) => {
-                let key = GenericArray::from_slice(&key[..24]);
-                let nonce = Ocb3Nonce::from_slice(nonce);
-                let cipher = Aes192Ocb3::new(key);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = Array::try_from(key).expect("Invariant violation");
+                let nonce = Ocb3Nonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                let cipher = Aes192Ocb3::new(&key);
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             (SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb) => {
-                let key = GenericArray::from_slice(&key[..32]);
-                let nonce = Ocb3Nonce::from_slice(nonce);
-                let cipher = Aes256Ocb3::new(key);
-                cipher.encrypt_in_place(nonce, associated_data, buffer)
+                let key = Array::try_from(key).expect("Invariant violation");
+                let nonce = Ocb3Nonce::try_from(nonce).map_err(|_| Error::InvalidNonce)?;
+                let cipher = Aes256Ocb3::new(&key);
+                cipher.encrypt_in_place(&nonce, associated_data, buffer)
             }
             _ => {
                 return Err(UnsupporedAlgorithmSnafu { alg: *self }.build());
@@ -257,7 +273,7 @@ pub(crate) fn aead_setup_rfc9580(
     chunk_size: ChunkSize,
     salt: &[u8],
     ikm: &[u8],
-) -> ([u8; 5], Zeroizing<Vec<u8>>, Vec<u8>) {
+) -> Result<([u8; 5], Zeroizing<Vec<u8>>, Vec<u8>), Error> {
     let info = [
         Tag::SymEncryptedProtectedData.encode(), // packet type
         0x02,                                    // version
@@ -270,15 +286,26 @@ pub(crate) fn aead_setup_rfc9580(
     let mut okm = Zeroizing::new([0u8; 42]);
     hk.expand(&info, okm.as_mut_slice()).expect("42");
 
-    let mut message_key = Zeroizing::new(vec![0; sym_alg.key_size()]);
-    message_key.copy_from_slice(&okm.as_slice()[..sym_alg.key_size()]);
+    let (key, rest) = okm
+        .split_at_checked(sym_alg.key_size())
+        .ok_or_else(|| UnsupporedAlgorithmSnafu { alg: aead }.build())?;
+    let message_key = Zeroizing::new(key.to_vec());
 
-    let raw_iv_len = aead.nonce_size() - 8;
-    let iv = &okm[sym_alg.key_size()..sym_alg.key_size() + raw_iv_len];
-    let mut nonce = vec![0u8; aead.nonce_size()];
-    nonce[..raw_iv_len].copy_from_slice(iv);
+    let Some(nonce_size) = aead.nonce_size() else {
+        return Err(UnsupporedAlgorithmSnafu { alg: aead }.build());
+    };
 
-    (info, message_key, nonce)
+    let raw_iv_len = nonce_size
+        .checked_sub(8)
+        .ok_or(UnsupporedAlgorithmSnafu { alg: aead }.build())?;
+
+    let iv = rest
+        .get(..raw_iv_len)
+        .ok_or_else(|| UnsupporedAlgorithmSnafu { alg: aead }.build())?;
+    let mut nonce = iv.to_vec();
+    nonce.resize(nonce_size, 0);
+
+    Ok((info, message_key, nonce))
 }
 
 /// Allowed chunk sizes.
@@ -322,9 +349,9 @@ impl ChunkSize {
 mod tests {
     use std::io::Read;
 
+    use chacha20::ChaCha8Rng;
     use log::info;
-    use rand::{Rng, SeedableRng};
-    use rand_chacha::ChaCha8Rng;
+    use rand::{RngExt, SeedableRng};
 
     use super::*;
 

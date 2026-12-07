@@ -1,11 +1,12 @@
+use elliptic_curve::Generate;
 use ml_dsa::MlDsa87;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use signature::{Signer as _, Verifier};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
-    crypto::{hash::HashAlgorithm, Signer},
-    errors::{ensure, ensure_eq, format_err, Result},
+    crypto::{Signer, hash::HashAlgorithm},
+    errors::{Result, bail, ensure, ensure_eq, format_err},
     ser::Serialize,
     types::{MlDsa87Ed448PublicParams, SignatureBytes},
 };
@@ -20,7 +21,7 @@ pub const ML_DSA87_KEY_LEN: usize = 32;
 pub struct SecretKey {
     /// The secret point.
     #[debug("..")]
-    ed448: cx448::SigningKey,
+    ed448: ed448_goldilocks::SigningKey,
     /// Holds the 32-byte seed and the expanded key, and wipes both on drop.
     #[debug("{}", hex::encode(AsRef::<ml_dsa::VerifyingKey<_>>::as_ref(&**ml_dsa).encode()))]
     ml_dsa: Box<ml_dsa::SigningKey<MlDsa87>>,
@@ -41,8 +42,8 @@ impl From<&SecretKey> for MlDsa87Ed448PublicParams {
 
 impl SecretKey {
     /// Generate an Ed448 `SecretKey`.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R) -> Self {
-        let ed448 = cx448::SigningKey::generate(&mut rng);
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
+        let ed448 = ed448_goldilocks::SigningKey::generate_from_rng(rng);
         let mut ml_dsa_seed = [0u8; ML_DSA87_KEY_LEN];
         rng.fill_bytes(&mut ml_dsa_seed);
         let ml_dsa = Box::new(ml_dsa::SigningKey::from_seed(&ml_dsa_seed.into()));
@@ -56,7 +57,10 @@ impl SecretKey {
         ed448: [u8; ED448_KEY_LEN],
         ml_dsa: [u8; ML_DSA87_KEY_LEN],
     ) -> Result<Self> {
-        let ed448 = cx448::SigningKey::from(cx448::SecretKey::from_slice(&ed448));
+        let ed448 = ed448_goldilocks::SigningKey::from(
+            ed448_goldilocks::SecretKey::try_from(&ed448[..])
+                .map_err(|_| format_err!("invalid Ed448 secret key"))?,
+        );
         // use the seed format
         let ml_dsa = Box::new(ml_dsa::SigningKey::from_seed(&ml_dsa.into()));
 
@@ -113,7 +117,7 @@ impl Signer for SecretKey {
 
 /// Verify an EdDSA signature.
 pub fn verify(
-    ed_key: &cx448::VerifyingKey,
+    ed_key: &ed448_goldilocks::VerifyingKey,
     ml_dsa_key: &ml_dsa::VerifyingKey<MlDsa87>,
     hash: HashAlgorithm,
     hashed: &[u8],
@@ -122,10 +126,13 @@ pub fn verify(
     hash.ensure_pqc_signature_hash()?;
     ensure_eq!(sig_bytes.len(), 114 + 4627, "invalid signature length");
 
-    let ed_sig = cx448::Signature::try_from(&sig_bytes[..114])?;
+    let Some((ed_bytes, ml_bytes)) = sig_bytes.split_at_checked(114) else {
+        bail!("invalid signature length");
+    };
+    let ed_sig = ed448_goldilocks::Signature::try_from(ed_bytes)?;
     ed_key.verify(hashed, &ed_sig)?;
 
-    let ml_sig = ml_dsa::Signature::<MlDsa87>::try_from(&sig_bytes[114..])
+    let ml_sig = ml_dsa::Signature::<MlDsa87>::try_from(ml_bytes)
         .map_err(|_| format_err!("invalid ML-DSA signature encoding"))?;
     ensure!(
         ml_dsa_key.verify_with_context(hashed, &[], &ml_sig),
@@ -137,9 +144,9 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    use chacha20::ChaCha8Rng;
     use proptest::prelude::*;
     use rand::SeedableRng;
-    use rand_chacha::ChaCha8Rng;
 
     use super::*;
 

@@ -1,8 +1,8 @@
 //! `Debug` output must never contain secret key material, session keys or passphrases.
 
 use bytes::{Bytes, BytesMut};
+use chacha20::ChaCha8Rng;
 use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
 use zeroize::Zeroizing;
 
 use crate::{

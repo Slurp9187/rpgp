@@ -1,13 +1,14 @@
 use bytes::BytesMut;
 use ecdsa::SigningKey;
+use elliptic_curve::Generate;
 use p521::NistP521;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use signature::hazmat::{PrehashSigner, PrehashVerifier};
 use zeroize::ZeroizeOnDrop;
 
 use crate::{
-    crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm, Signer},
-    errors::{bail, ensure, ensure_eq, unsupported_err, Error, Result},
+    crypto::{Signer, ecc_curve::ECCCurve, hash::HashAlgorithm},
+    errors::{Error, Result, bail, ensure, unsupported_err},
     ser::Serialize,
     types::{EcdsaPublicParams, Mpi, SignatureBytes},
 };
@@ -51,19 +52,19 @@ impl TryFrom<&SecretKey> for EcdsaPublicParams {
 
     fn try_from(value: &SecretKey) -> std::result::Result<Self, Self::Error> {
         match value {
-            SecretKey::P256(ref p) => Ok(EcdsaPublicParams::P256 {
+            SecretKey::P256(p) => Ok(EcdsaPublicParams::P256 {
                 key: p.public_key(),
             }),
-            SecretKey::P384(ref p) => Ok(EcdsaPublicParams::P384 {
+            SecretKey::P384(p) => Ok(EcdsaPublicParams::P384 {
                 key: p.public_key(),
             }),
-            SecretKey::P521(ref p) => Ok(EcdsaPublicParams::P521 {
+            SecretKey::P521(p) => Ok(EcdsaPublicParams::P521 {
                 key: p.public_key(),
             }),
-            SecretKey::Secp256k1(ref p) => Ok(EcdsaPublicParams::Secp256k1 {
+            SecretKey::Secp256k1(p) => Ok(EcdsaPublicParams::Secp256k1 {
                 key: p.public_key(),
             }),
-            SecretKey::Unsupported { ref curve, .. } => {
+            SecretKey::Unsupported { curve, .. } => {
                 bail!("unsupported curve, cannot convert: {}", curve);
             }
         }
@@ -72,22 +73,22 @@ impl TryFrom<&SecretKey> for EcdsaPublicParams {
 
 impl SecretKey {
     /// Generate an ECDSA `SecretKey`.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R, curve: &ECCCurve) -> Result<Self> {
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R, curve: &ECCCurve) -> Result<Self> {
         match curve {
             ECCCurve::P256 => {
-                let secret = p256::SecretKey::random(&mut rng);
+                let secret = p256::SecretKey::generate_from_rng(rng);
                 Ok(SecretKey::P256(secret))
             }
             ECCCurve::P384 => {
-                let secret = p384::SecretKey::random(&mut rng);
+                let secret = p384::SecretKey::generate_from_rng(rng);
                 Ok(SecretKey::P384(secret))
             }
             ECCCurve::P521 => {
-                let secret = p521::SecretKey::random(&mut rng);
+                let secret = p521::SecretKey::generate_from_rng(rng);
                 Ok(SecretKey::P521(secret))
             }
             ECCCurve::Secp256k1 => {
-                let secret = k256::SecretKey::random(&mut rng);
+                let secret = k256::SecretKey::generate_from_rng(rng);
                 Ok(SecretKey::Secp256k1(secret))
             }
             _ => unsupported_err!("curve {:?} for ECDSA", curve),
@@ -274,16 +275,18 @@ pub fn verify(
     match p {
         EcdsaPublicParams::P256 { key, .. } => {
             const FLEN: usize = 32;
-            ensure_eq!(sig.len(), 2);
-            let r = sig[0].as_ref();
-            let s = sig[1].as_ref();
+            let [r, s] = sig else {
+                bail!("invalid signature: expected 2 values, got {}", sig.len());
+            };
+            let r = r.as_ref();
+            let s = s.as_ref();
             ensure!(r.len() <= FLEN, "invalid R (len)");
             ensure!(s.len() <= FLEN, "invalid S (len)");
-            let mut sig_bytes = [0u8; 2 * FLEN];
-
             // add padding if the values were encoded short
-            sig_bytes[(FLEN - r.len())..FLEN].copy_from_slice(r);
-            sig_bytes[FLEN + (FLEN - s.len())..].copy_from_slice(s);
+            let mut sig_bytes = vec![0u8; FLEN - r.len()];
+            sig_bytes.extend_from_slice(r);
+            sig_bytes.resize(2 * FLEN - s.len(), 0);
+            sig_bytes.extend_from_slice(s);
 
             let sig = p256::ecdsa::Signature::try_from(&sig_bytes[..])?;
             let pk = p256::ecdsa::VerifyingKey::from_affine(key.as_affine().to_owned())?;
@@ -294,19 +297,20 @@ pub fn verify(
         }
         EcdsaPublicParams::P384 { key, .. } => {
             const FLEN: usize = 48;
-            ensure_eq!(sig.len(), 2);
-
-            let r = sig[0].as_ref();
-            let s = sig[1].as_ref();
+            let [r, s] = sig else {
+                bail!("invalid signature: expected 2 values, got {}", sig.len());
+            };
+            let r = r.as_ref();
+            let s = s.as_ref();
 
             ensure!(r.len() <= FLEN, "invalid R (len)");
             ensure!(s.len() <= FLEN, "invalid S (len)");
 
-            let mut sig_bytes = [0u8; 2 * FLEN];
-
             // add padding if the values were encoded short
-            sig_bytes[(FLEN - r.len())..FLEN].copy_from_slice(r);
-            sig_bytes[FLEN + (FLEN - s.len())..].copy_from_slice(s);
+            let mut sig_bytes = vec![0u8; FLEN - r.len()];
+            sig_bytes.extend_from_slice(r);
+            sig_bytes.resize(2 * FLEN - s.len(), 0);
+            sig_bytes.extend_from_slice(s);
 
             let pk = p384::ecdsa::VerifyingKey::from_affine(key.as_affine().to_owned())?;
             let sig = p384::ecdsa::Signature::try_from(&sig_bytes[..])?;
@@ -317,19 +321,20 @@ pub fn verify(
         }
         EcdsaPublicParams::P521 { key, .. } => {
             const FLEN: usize = 66;
-            ensure_eq!(sig.len(), 2);
-
-            let r = sig[0].as_ref();
-            let s = sig[1].as_ref();
+            let [r, s] = sig else {
+                bail!("invalid signature: expected 2 values, got {}", sig.len());
+            };
+            let r = r.as_ref();
+            let s = s.as_ref();
 
             ensure!(r.len() <= FLEN, "invalid R (len)");
             ensure!(s.len() <= FLEN, "invalid S (len)");
 
-            let mut sig_bytes = [0u8; 2 * FLEN];
-
             // add padding if the values were encoded short
-            sig_bytes[(FLEN - r.len())..FLEN].copy_from_slice(r);
-            sig_bytes[FLEN + (FLEN - s.len())..].copy_from_slice(s);
+            let mut sig_bytes = vec![0u8; FLEN - r.len()];
+            sig_bytes.extend_from_slice(r);
+            sig_bytes.resize(2 * FLEN - s.len(), 0);
+            sig_bytes.extend_from_slice(s);
 
             let pk = p521::ecdsa::VerifyingKey::from_affine(key.as_affine().to_owned())?;
             let sig = p521::ecdsa::Signature::try_from(&sig_bytes[..])?;
@@ -340,16 +345,18 @@ pub fn verify(
         }
         EcdsaPublicParams::Secp256k1 { key, .. } => {
             const FLEN: usize = 32;
-            ensure_eq!(sig.len(), 2);
-            let r = sig[0].as_ref();
-            let s = sig[1].as_ref();
+            let [r, s] = sig else {
+                bail!("invalid signature: expected 2 values, got {}", sig.len());
+            };
+            let r = r.as_ref();
+            let s = s.as_ref();
             ensure!(r.len() <= FLEN, "invalid R (len)");
             ensure!(s.len() <= FLEN, "invalid S (len)");
-            let mut sig_bytes = [0u8; 2 * FLEN];
-
             // add padding if the values were encoded short
-            sig_bytes[(FLEN - r.len())..FLEN].copy_from_slice(r);
-            sig_bytes[FLEN + (FLEN - s.len())..].copy_from_slice(s);
+            let mut sig_bytes = vec![0u8; FLEN - r.len()];
+            sig_bytes.extend_from_slice(r);
+            sig_bytes.resize(2 * FLEN - s.len(), 0);
+            sig_bytes.extend_from_slice(s);
 
             let pk = k256::ecdsa::VerifyingKey::from_affine(key.as_affine().to_owned())?;
             let sig = k256::ecdsa::Signature::try_from(&sig_bytes[..])?;
@@ -366,34 +373,35 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
+    use elliptic_curve::Generate;
     use proptest::prelude::*;
     use rand::SeedableRng;
 
     prop_compose! {
         pub fn key_p256_gen()(seed: u64) -> p256::SecretKey {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-             p256::SecretKey::random(&mut rng)
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+             p256::SecretKey::generate_from_rng(&mut rng)
         }
     }
 
     prop_compose! {
         pub fn key_p384_gen()(seed: u64) -> p384::SecretKey {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-            p384::SecretKey::random(&mut rng)
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            p384::SecretKey::generate_from_rng(&mut rng)
         }
     }
 
     prop_compose! {
         pub fn key_p521_gen()(seed: u64) -> p521::SecretKey {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-            p521::SecretKey::random(&mut rng)
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            p521::SecretKey::generate_from_rng(&mut rng)
         }
     }
 
     prop_compose! {
         pub fn key_k256_gen()(seed: u64) -> k256::SecretKey {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-            k256::SecretKey::random(&mut rng)
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            k256::SecretKey::generate_from_rng(&mut rng)
         }
     }
 }

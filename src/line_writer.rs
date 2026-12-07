@@ -2,9 +2,9 @@
 
 use std::io;
 
-use generic_array::{
-    typenum::{Sum, Unsigned, U2},
-    ArrayLength, GenericArray,
+use cipher::{
+    array::{Array, ArraySize},
+    typenum::{Sum, U2, Unsigned},
 };
 
 const CRLF: [u8; 2] = *b"\r\n";
@@ -38,9 +38,9 @@ impl AsRef<[u8]> for LineBreak {
 pub struct LineWriter<'a, W, N>
 where
     W: io::Write,
-    N: Unsigned + ArrayLength<u8>,
+    N: Unsigned + ArraySize,
     N: std::ops::Add<U2>,
-    Sum<N, U2>: ArrayLength<u8>,
+    Sum<N, U2>: ArraySize,
 {
     /// Which kind of line break to insert.
     line_break: LineBreak,
@@ -48,10 +48,10 @@ where
     w: &'a mut W,
     /// Holds a partial chunk, if any, after the last `write()`, so that we may then fill the chunk
     /// with the next `write()`, write it, then proceed with the rest of the input normally.
-    extra: GenericArray<u8, N>,
+    extra: Array<u8, N>,
     /// How much of `extra` is occupied, in `[0, N]`.
     extra_len: usize,
-    buffer: GenericArray<u8, Sum<N, U2>>,
+    buffer: Array<u8, Sum<N, U2>>,
     /// True iff partial last chunk has been written.
     finished: bool,
     /// panic safety: don't write again in destructor if writer panicked while we were writing to it
@@ -61,9 +61,9 @@ where
 impl<'a, W, N> LineWriter<'a, W, N>
 where
     W: 'a + io::Write,
-    N: Unsigned + ArrayLength<u8>,
+    N: Unsigned + ArraySize,
     N: std::ops::Add<U2>,
-    Sum<N, U2>: ArrayLength<u8>,
+    Sum<N, U2>: ArraySize,
 {
     /// Creates a new encoder around an existing writer.
     pub fn new(w: &'a mut W, line_break: LineBreak) -> Self {
@@ -92,8 +92,12 @@ where
         };
 
         if self.extra_len > 0 {
+            let extra = self
+                .extra
+                .get(..self.extra_len)
+                .ok_or_else(|| io::Error::other("line buffer overflow"))?;
             self.panicked = true;
-            self.w.write_all(&self.extra[..self.extra_len])?;
+            self.w.write_all(extra)?;
             self.w.write_all(self.line_break.as_ref())?;
             self.panicked = false;
             // write succeeded, do not write the encoding of extra again if finish() is retried
@@ -108,9 +112,9 @@ where
 impl<'a, W, N> io::Write for LineWriter<'a, W, N>
 where
     W: 'a + io::Write,
-    N: Unsigned + ArrayLength<u8>,
+    N: Unsigned + ArraySize,
     N: std::ops::Add<U2>,
-    Sum<N, U2>: ArrayLength<u8>,
+    Sum<N, U2>: ArraySize,
 {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
         if self.finished {
@@ -131,12 +135,16 @@ where
         let line_break = self.line_break.as_ref();
 
         let orig_extra_len = self.extra_len;
+        let overflow = || io::Error::other("line buffer overflow");
 
         // process leftover stuff from last write
         if self.extra_len + input.len() < sl {
             // still not enough
+            self.extra
+                .get_mut(orig_extra_len..orig_extra_len + input.len())
+                .ok_or_else(overflow)?
+                .copy_from_slice(input);
             self.extra_len += input.len();
-            self.extra[orig_extra_len..self.extra_len].copy_from_slice(input);
             Ok(input.len())
         } else {
             let mut buffer_pos = 0;
@@ -144,7 +152,11 @@ where
 
             if self.extra_len > 0 {
                 let copied = ::std::cmp::min(orig_extra_len, self.buffer.len());
-                self.buffer[buffer_pos..buffer_pos + copied].copy_from_slice(&self.extra[..copied]);
+                let extra = self.extra.get(..copied).ok_or_else(overflow)?;
+                self.buffer
+                    .get_mut(buffer_pos..buffer_pos + copied)
+                    .ok_or_else(overflow)?
+                    .copy_from_slice(extra);
                 self.extra_len -= copied;
                 buffer_pos += copied;
             }
@@ -152,8 +164,13 @@ where
             if buffer_pos < sl {
                 let missing = ::std::cmp::min(sl - buffer_pos, input.len() - input_pos);
 
-                self.buffer[buffer_pos..buffer_pos + missing]
-                    .copy_from_slice(&input[input_pos..input_pos + missing]);
+                let src = input
+                    .get(input_pos..input_pos + missing)
+                    .ok_or_else(overflow)?;
+                self.buffer
+                    .get_mut(buffer_pos..buffer_pos + missing)
+                    .ok_or_else(overflow)?
+                    .copy_from_slice(src);
 
                 buffer_pos += missing;
                 input_pos += missing;
@@ -165,11 +182,15 @@ where
             }
 
             // insert line break
-            self.buffer[buffer_pos..buffer_pos + line_break.len()].copy_from_slice(line_break);
+            self.buffer
+                .get_mut(buffer_pos..buffer_pos + line_break.len())
+                .ok_or_else(overflow)?
+                .copy_from_slice(line_break);
             buffer_pos += line_break.len();
 
+            let line = self.buffer.get(..buffer_pos).ok_or_else(overflow)?;
             self.panicked = true;
-            let r = self.w.write_all(&self.buffer[..buffer_pos]);
+            let r = self.w.write_all(line);
             self.panicked = false;
 
             match r {
@@ -193,9 +214,9 @@ where
 impl<'a, W, N> Drop for LineWriter<'a, W, N>
 where
     W: 'a + io::Write,
-    N: Unsigned + ArrayLength<u8>,
+    N: Unsigned + ArraySize,
     N: std::ops::Add<U2>,
-    Sum<N, U2>: ArrayLength<u8>,
+    Sum<N, U2>: ArraySize,
 {
     fn drop(&mut self) {
         if !self.panicked {
@@ -212,7 +233,7 @@ mod tests {
     use std::io::Write;
 
     use base64::engine::general_purpose;
-    use generic_array::typenum::{self, U10};
+    use cipher::array::typenum::{self, U10};
 
     use super::*;
 
@@ -248,7 +269,9 @@ mod tests {
 
         assert_eq!(
             &buf[..],
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, b'\r', b'\n', 10, 11, b'\r', b'\n'][..]
+            &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, b'\r', b'\n', 10, 11, b'\r', b'\n'
+            ][..]
         );
     }
 
@@ -256,7 +279,7 @@ mod tests {
         ( $name:ident, $len:ty ) => {
             #[test]
             fn $name() {
-                use rand::{Rng, SeedableRng};
+                use rand::{RngExt, SeedableRng};
                 use rand_xorshift::XorShiftRng;
 
                 let rng = &mut XorShiftRng::from_seed([
@@ -268,7 +291,7 @@ mod tests {
                 {
                     let mut w = LineWriter::<_, $len>::new(&mut buf, LineBreak::Crlf);
                     for i in 0..100 {
-                        let data = (0..i).map(|_| rng.gen()).collect::<Vec<_>>();
+                        let data = (0..i).map(|_| rng.random()).collect::<Vec<_>>();
                         w.write_all(&data).unwrap();
                         list.extend(&data);
                     }

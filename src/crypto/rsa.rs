@@ -1,25 +1,23 @@
-use digest::{const_oid::AssociatedOid, Digest};
+use digest::{Digest, const_oid::AssociatedOid};
 use md5::Md5;
-use num_bigint::ModInverse;
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use ripemd::Ripemd160;
 use rsa::{
     pkcs1v15::{Pkcs1v15Encrypt, Signature as RsaSignature, SigningKey, VerifyingKey},
     traits::{PrivateKeyParts, PublicKeyParts},
-    RsaPrivateKey, RsaPublicKey,
 };
 use sha1_checked::Sha1; // not used for hashing, just as a source of the OID
 use sha2::{Sha224, Sha256, Sha384, Sha512};
 use sha3::{Sha3_256, Sha3_512};
 use signature::{
-    hazmat::{PrehashSigner, PrehashVerifier},
     SignatureEncoding,
+    hazmat::{PrehashSigner, PrehashVerifier},
 };
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    crypto::{hash::HashAlgorithm, Decryptor, Signer},
-    errors::{format_err, unsupported_err, Error, Result},
+    crypto::{Decryptor, Signer, hash::HashAlgorithm},
+    errors::{Error, Result, bail, format_err, unsupported_err},
     ser::Serialize,
     types::{Mpi, PkeskBytes, RsaPublicParams, SignatureBytes},
 };
@@ -39,20 +37,20 @@ const MAX_KEY_SIZE_GENERATE: usize = 4096;
 pub struct SecretKey(
     #[debug("..")]
     #[cfg_attr(test, proptest(strategy = "tests::key_gen()"))]
-    RsaPrivateKey,
+    rsa::PrivateKey,
 );
 
 impl SecretKey {
     /// Generate an RSA `SecretKey`.
     ///
     /// Errors on unsupported `bit_size`s.
-    pub fn generate<R: Rng + CryptoRng>(mut rng: R, bit_size: usize) -> Result<Self> {
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R, bit_size: usize) -> Result<Self> {
         if bit_size > MAX_KEY_SIZE_GENERATE {
             log::warn!("rejecting SecretKey::generate for RSA key size: {bit_size}");
             return Err(Error::InvalidKeyLength);
         }
 
-        let key = RsaPrivateKey::new(&mut rng, bit_size)?;
+        let key = rsa::PrivateKey::new(rng, bit_size)?;
 
         Ok(SecretKey(key))
     }
@@ -64,8 +62,9 @@ impl SecretKey {
         q: Mpi,
         _u: Mpi,
     ) -> Result<Self> {
-        let secret_key = RsaPrivateKey::from_components(
-            pub_params.key.n().clone(),
+        let n = pub_params.key.n().clone().get();
+        let secret_key = rsa::PrivateKey::from_components(
+            n,
             pub_params.key.e().clone(),
             d.into(),
             vec![p.into(), q.into()],
@@ -74,18 +73,15 @@ impl SecretKey {
     }
 
     /// Returns `d`, `p`, `q`, `u` as MPIs
-    fn to_mpi(&self) -> (Mpi, Mpi, Mpi, Mpi) {
+    fn to_mpi(&self) -> Result<(Mpi, Mpi, Mpi, Mpi)> {
         let d = self.0.d();
-        let p = &self.0.primes()[0];
-        let q = &self.0.primes()[1];
-        let u = p
-            .clone()
-            .mod_inverse(q)
-            .expect("invalid prime")
-            .to_biguint()
-            .expect("invalid prime");
+        let [p, q, ..] = self.0.primes() else {
+            bail!("RSA private key has fewer than two primes");
+        };
+        let q = q.as_nz_ref();
+        let u = p.clone().invert_mod(q).expect("invalid prime");
 
-        (Mpi::from(d), Mpi::from(p), Mpi::from(q), Mpi::from(u))
+        Ok((Mpi::from(d), Mpi::from(p), Mpi::from(q), Mpi::from(u)))
     }
 
     /// Returns the modulus size in bytes.
@@ -94,19 +90,20 @@ impl SecretKey {
     }
 
     /// Returns `d`, `p`, `q`, `u` in big endian
-    pub fn to_bytes(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-        let d = self.0.d().to_bytes_be();
-        let p = self.0.primes()[0].to_bytes_be();
-        let q = self.0.primes()[1].to_bytes_be();
-        let u = self.0.primes()[0]
-            .clone()
-            .mod_inverse(&self.0.primes()[1])
-            .expect("invalid prime")
-            .to_biguint()
-            .expect("invalid prime")
-            .to_bytes_be();
+    pub fn to_bytes(&self) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let [p, q, ..] = self.0.primes() else {
+            bail!("RSA private key has fewer than two primes");
+        };
 
-        (d, p, q, u)
+        let d = self.0.d().to_be_bytes();
+        let q = q.as_nz_ref();
+        let u = p.clone().invert_mod(q).expect("invalid prime");
+
+        let p = p.to_be_bytes();
+        let q = q.to_be_bytes();
+        let u = u.to_be_bytes();
+
+        Ok((d.to_vec(), p.to_vec(), q.to_vec(), u.to_vec()))
     }
 }
 
@@ -120,7 +117,7 @@ impl From<&SecretKey> for RsaPublicParams {
 
 impl Serialize for SecretKey {
     fn to_writer<W: std::io::Write>(&self, writer: &mut W) -> Result<()> {
-        let (d, p, q, u) = self.to_mpi();
+        let (d, p, q, u) = self.to_mpi()?;
         d.to_writer(writer)?;
         p.to_writer(writer)?;
         q.to_writer(writer)?;
@@ -131,7 +128,10 @@ impl Serialize for SecretKey {
 
     fn write_len(&self) -> usize {
         let mut sum = 0;
-        let (d, p, q, u) = self.to_mpi();
+        // to_writer returns the same error.
+        let Ok((d, p, q, u)) = self.to_mpi() else {
+            return 0;
+        };
         sum += d.write_len();
         sum += p.write_len();
         sum += q.write_len();
@@ -145,7 +145,20 @@ impl Decryptor for SecretKey {
 
     /// RSA decryption using PKCS1v15 padding.
     fn decrypt(&self, mpi: Self::EncryptionFields<'_>) -> Result<Zeroizing<Vec<u8>>> {
-        let m = self.0.decrypt(Pkcs1v15Encrypt, mpi.as_ref())?;
+        // An MPI carries no leading zero octets, so a ciphertext whose
+        // value is below 2^(8 * (k - 1)) arrives shorter than the modulus
+        // (about one in 256 of them). The RSA crate takes exactly k octets
+        // (RFC 8017, section 7.2.2, step 1), so pad it back out, as
+        // `verify` does for short signatures.
+        let ciphertext = mpi.as_ref();
+        let size = self.0.size();
+        let m = if ciphertext.len() < size {
+            let mut padded = vec![0u8; size - ciphertext.len()];
+            padded.extend_from_slice(ciphertext);
+            self.0.decrypt(Pkcs1v15Encrypt, &padded)?
+        } else {
+            self.0.decrypt(Pkcs1v15Encrypt, ciphertext)?
+        };
 
         Ok(m.into())
     }
@@ -173,26 +186,26 @@ impl Signer for SecretKey {
     }
 }
 
-impl From<RsaPrivateKey> for SecretKey {
-    fn from(key: RsaPrivateKey) -> Self {
+impl From<rsa::PrivateKey> for SecretKey {
+    fn from(key: rsa::PrivateKey) -> Self {
         Self(key)
     }
 }
 
 /// RSA encryption using PKCS1v15 padding.
-pub fn encrypt<R: CryptoRng + Rng>(
-    mut rng: R,
-    key: &RsaPublicKey,
+pub fn encrypt<R: CryptoRng + ?Sized>(
+    rng: &mut R,
+    key: &rsa::PublicKey,
     plaintext: &[u8],
 ) -> Result<PkeskBytes> {
-    let data = key.encrypt(&mut rng, Pkcs1v15Encrypt, plaintext)?;
+    let data = key.encrypt(rng, Pkcs1v15Encrypt, plaintext)?;
 
     Ok(PkeskBytes::Rsa {
         mpi: Mpi::from_slice(&data[..]),
     })
 }
 
-fn verify_int<D>(key: &RsaPublicKey, hashed: &[u8], signature: &RsaSignature) -> Result<()>
+fn verify_int<D>(key: &rsa::PublicKey, hashed: &[u8], signature: &RsaSignature) -> Result<()>
 where
     D: Digest + AssociatedOid,
 {
@@ -201,7 +214,7 @@ where
         .map_err(Into::into)
 }
 
-fn sign_int<D>(key: RsaPrivateKey, digest: &[u8]) -> Result<RsaSignature>
+fn sign_int<D>(key: rsa::PrivateKey, digest: &[u8]) -> Result<RsaSignature>
 where
     D: Digest + AssociatedOid,
 {
@@ -212,7 +225,7 @@ where
 
 /// Verify a RSA, PKCS1v15 padded signature.
 pub fn verify(
-    key: &rsa::RsaPublicKey,
+    key: &rsa::PublicKey,
     hash: HashAlgorithm,
     hashed: &[u8],
     signature: &[u8],
@@ -220,9 +233,8 @@ pub fn verify(
     let signature = if signature.len() < key.size() {
         // RSA short signatures are allowed by PGP, but not by the RSA crate.
         // So we pad out the signature if we encounter a short one.
-        let mut signature_padded = vec![0u8; key.size()];
-        let diff = key.size() - signature.len();
-        signature_padded[diff..].copy_from_slice(signature);
+        let mut signature_padded = vec![0u8; key.size() - signature.len()];
+        signature_padded.extend_from_slice(signature);
         RsaSignature::try_from(&signature_padded[..])?
     } else {
         RsaSignature::try_from(signature)?
@@ -247,14 +259,47 @@ pub fn verify(
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
-    use rand::SeedableRng;
+    use rand::{Rng, SeedableRng};
 
     use super::*;
+    use crate::crypto::Decryptor;
+
+    /// A ciphertext whose MPI is shorter than the modulus (its leading
+    /// octets were zero) decrypts like any other.
+    #[test]
+    fn decrypts_a_ciphertext_shorter_than_the_modulus() {
+        let mut rng = chacha20::ChaCha8Rng::seed_from_u64(0);
+        let key = SecretKey::generate(&mut rng, 1024).expect("key");
+        let public = key.0.to_public_key();
+
+        let (mut short, mut full) = (0, 0);
+        while short < 3 || full < 3 {
+            let mut session_key = [0u8; 33];
+            rng.fill_bytes(&mut session_key);
+            let PkeskBytes::Rsa { mpi } =
+                encrypt(&mut rng, &public, &session_key).expect("encrypt")
+            else {
+                panic!("an RSA PKESK");
+            };
+            if mpi.len() < key.size() {
+                short += 1;
+            } else {
+                full += 1;
+            }
+            assert_eq!(
+                key.decrypt(&mpi).expect("decrypts").as_slice(),
+                session_key,
+                "a {}-octet ciphertext for a {}-octet modulus",
+                mpi.len(),
+                key.size()
+            );
+        }
+    }
 
     prop_compose! {
-        pub fn key_gen()(seed: u64) -> RsaPrivateKey {
-            let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
-            RsaPrivateKey::new(&mut rng, 512).unwrap()
+        pub fn key_gen()(seed: u64) -> rsa::PrivateKey {
+            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            rsa::PrivateKey::new_unchecked(&mut rng, 512).unwrap()
         }
     }
 }

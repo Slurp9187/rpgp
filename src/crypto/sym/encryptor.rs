@@ -3,8 +3,8 @@ use blowfish::Blowfish;
 use bytes::{Buf, Bytes, BytesMut};
 use camellia::{Camellia128, Camellia192, Camellia256};
 use cast5::Cast5;
-use cfb_mode::{cipher::KeyIvInit, BufEncryptor};
-use cipher::{BlockCipher, BlockDecrypt, BlockEncryptMut, BlockSizeUser};
+use cfb_mode::{BufEncryptor, cipher::KeyIvInit};
+use cipher::{BlockCipherEncrypt, BlockSizeUser};
 use des::TdesEde3;
 use idea::Idea;
 use log::debug;
@@ -14,7 +14,7 @@ use twofish::Twofish;
 
 use crate::{
     crypto::sym::SymmetricKeyAlgorithm,
-    errors::{bail, unsupported_err, Result},
+    errors::{Result, bail, unsupported_err},
     util::fill_buffer,
 };
 
@@ -38,8 +38,8 @@ where
 }
 
 impl<R: std::io::Read> StreamEncryptor<R> {
-    pub fn new<B: Rng + CryptoRng>(
-        rng: B,
+    pub fn new<B: CryptoRng + ?Sized>(
+        rng: &mut B,
         alg: SymmetricKeyAlgorithm,
         key: &[u8],
         plaintext: R,
@@ -94,33 +94,33 @@ where
 {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Idea(ref mut i) => i.read(buf),
-            Self::TripleDes(ref mut i) => i.read(buf),
-            Self::Cast5(ref mut i) => i.read(buf),
-            Self::Blowfish(ref mut i) => i.read(buf),
-            Self::Aes128(ref mut i) => i.read(buf),
-            Self::Aes192(ref mut i) => i.read(buf),
-            Self::Aes256(ref mut i) => i.read(buf),
-            Self::Twofish(ref mut i) => i.read(buf),
-            Self::Camellia128(ref mut i) => i.read(buf),
-            Self::Camellia192(ref mut i) => i.read(buf),
-            Self::Camellia256(ref mut i) => i.read(buf),
+            Self::Idea(i) => i.read(buf),
+            Self::TripleDes(i) => i.read(buf),
+            Self::Cast5(i) => i.read(buf),
+            Self::Blowfish(i) => i.read(buf),
+            Self::Aes128(i) => i.read(buf),
+            Self::Aes192(i) => i.read(buf),
+            Self::Aes256(i) => i.read(buf),
+            Self::Twofish(i) => i.read(buf),
+            Self::Camellia128(i) => i.read(buf),
+            Self::Camellia192(i) => i.read(buf),
+            Self::Camellia256(i) => i.read(buf),
         }
     }
 
     fn read_to_end(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
         match self {
-            Self::Idea(ref mut i) => i.read_to_end(buf),
-            Self::TripleDes(ref mut i) => i.read_to_end(buf),
-            Self::Cast5(ref mut i) => i.read_to_end(buf),
-            Self::Blowfish(ref mut i) => i.read_to_end(buf),
-            Self::Aes128(ref mut i) => i.read_to_end(buf),
-            Self::Aes192(ref mut i) => i.read_to_end(buf),
-            Self::Aes256(ref mut i) => i.read_to_end(buf),
-            Self::Twofish(ref mut i) => i.read_to_end(buf),
-            Self::Camellia128(ref mut i) => i.read_to_end(buf),
-            Self::Camellia192(ref mut i) => i.read_to_end(buf),
-            Self::Camellia256(ref mut i) => i.read_to_end(buf),
+            Self::Idea(i) => i.read_to_end(buf),
+            Self::TripleDes(i) => i.read_to_end(buf),
+            Self::Cast5(i) => i.read_to_end(buf),
+            Self::Blowfish(i) => i.read_to_end(buf),
+            Self::Aes128(i) => i.read_to_end(buf),
+            Self::Aes192(i) => i.read_to_end(buf),
+            Self::Aes256(i) => i.read_to_end(buf),
+            Self::Twofish(i) => i.read_to_end(buf),
+            Self::Camellia128(i) => i.read_to_end(buf),
+            Self::Camellia192(i) => i.read_to_end(buf),
+            Self::Camellia256(i) => i.read_to_end(buf),
         }
     }
 }
@@ -128,7 +128,7 @@ where
 #[derive(derive_more::Debug)]
 pub enum StreamEncryptorInner<M, R>
 where
-    M: BlockDecrypt + BlockEncryptMut + BlockCipher,
+    M: BlockCipherEncrypt,
     BufEncryptor<M>: KeyIvInit,
     R: std::io::Read,
 {
@@ -157,25 +157,28 @@ where
 
 impl<M, R> StreamEncryptorInner<M, R>
 where
-    M: BlockDecrypt + BlockEncryptMut + BlockCipher,
+    M: BlockCipherEncrypt,
     BufEncryptor<M>: KeyIvInit,
     R: std::io::Read,
 {
-    fn new<RAND>(mut rng: RAND, source: R, key: &[u8]) -> Result<Self>
+    fn new<RAND>(rng: &mut RAND, source: R, key: &[u8]) -> Result<Self>
     where
-        RAND: Rng + CryptoRng,
+        RAND: Rng + CryptoRng + ?Sized,
     {
         debug!("protected encrypt stream");
 
         let bs = <M as BlockSizeUser>::block_size();
-        let mut prefix = vec![0u8; bs + 2];
+        let mut prefix = Vec::with_capacity(bs + 2);
 
         // prefix
-        rng.fill_bytes(&mut prefix[..bs]);
+        prefix.resize(bs, 0);
+        rng.fill_bytes(&mut prefix);
 
         // add quick check
-        prefix[bs] = prefix[bs - 2];
-        prefix[bs + 1] = prefix[bs - 1];
+        let Some(&quick_check) = prefix.last_chunk::<2>() else {
+            bail!("block size {} is too small", bs);
+        };
+        prefix.extend_from_slice(&quick_check);
 
         // checksum over unencrypted data
         let mut hasher = Sha1::default();
@@ -301,12 +304,12 @@ where
                 let mdc_header = [0xD3, 0x14];
                 hasher.update(mdc_header);
 
-                let mut mdc = BytesMut::zeroed(22);
-                mdc[..2].copy_from_slice(&mdc_header);
+                let mut mdc = BytesMut::with_capacity(22);
+                mdc.extend_from_slice(&mdc_header);
 
                 // mdc body
-                let checksum = &hasher.finalize()[..20];
-                mdc[2..22].copy_from_slice(checksum);
+                let checksum = hasher.finalize();
+                mdc.extend_from_slice(&checksum);
 
                 encryptor.encrypt(&mut mdc[..]);
                 *self = Self::Mdc { mdc: mdc.freeze() };
@@ -325,7 +328,7 @@ where
 
 impl<M, R> std::io::Read for StreamEncryptorInner<M, R>
 where
-    M: BlockDecrypt + BlockEncryptMut + BlockCipher,
+    M: BlockCipherEncrypt,
     BufEncryptor<M>: KeyIvInit,
     R: std::io::Read,
 {
@@ -334,20 +337,10 @@ where
         match self {
             Self::Prefix { prefix, .. } => {
                 // Prefix
-                let to_write = buf.len().min(prefix.remaining());
-                prefix.copy_to_slice(&mut buf[..to_write]);
-                Ok(to_write)
+                prefix.reader().read(buf)
             }
-            Self::Data { buffer, .. } => {
-                let to_write = buf.len().min(buffer.remaining());
-                buffer.copy_to_slice(&mut buf[..to_write]);
-                Ok(to_write)
-            }
-            Self::Mdc { mdc } => {
-                let to_write = buf.len().min(mdc.remaining());
-                mdc.copy_to_slice(&mut buf[..to_write]);
-                Ok(to_write)
-            }
+            Self::Data { buffer, .. } => buffer.reader().read(buf),
+            Self::Mdc { mdc } => mdc.reader().read(buf),
             Self::Done => Ok(0),
             Self::Unknown => unreachable!("error state"),
         }
@@ -361,19 +354,19 @@ where
                 Self::Prefix { prefix, .. } => {
                     // Prefix
                     let to_write = prefix.remaining();
-                    buf.extend_from_slice(&prefix[..to_write]);
+                    buf.extend_from_slice(prefix);
                     prefix.advance(to_write);
                     read += to_write;
                 }
                 Self::Data { buffer, .. } => {
                     let to_write = buffer.remaining();
-                    buf.extend_from_slice(&buffer[..to_write]);
+                    buf.extend_from_slice(buffer);
                     buffer.advance(to_write);
                     read += to_write;
                 }
                 Self::Mdc { mdc } => {
                     let to_write = mdc.remaining();
-                    buf.extend_from_slice(&mdc[..to_write]);
+                    buf.extend_from_slice(mdc);
                     mdc.advance(to_write);
                     read += to_write;
                 }
