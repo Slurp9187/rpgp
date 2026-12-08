@@ -149,7 +149,7 @@ wasm = ["getrandom/wasm_js", "web-time"]
 large-rsa = []
 malformed-artifact-compat = []
 
-pqc = ["dep:ml-kem", "dep:ml-dsa", "dep:slh-dsa", "dep:shake"]
+pqc = ["dep:ml-kem", "dep:ml-dsa", "dep:slh-dsa", "dep:shake", "dep:getrandom"]
 # Keep unlocked secret key material encrypted under a per-process key while idle.
 sealed-secrets = ["dep:getrandom", "aes-gcm/alloc"]
 draft-wussler-openpgp-forwarding = []

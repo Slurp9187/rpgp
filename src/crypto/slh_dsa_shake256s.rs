@@ -4,10 +4,13 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     crypto::{Signer, hash::HashAlgorithm},
-    errors::{Result, ensure, ensure_eq, format_err},
+    errors::{Result, ensure_eq, format_err},
     ser::Serialize,
     types::{SignatureBytes, SlhDsaShake256sPublicParams},
 };
+
+/// Size in bytes of each SLH-DSA seed and of `opt_rand` (FIPS 205's n).
+const N: usize = 32;
 
 /// Size in bytes of the serialized secret key.
 pub const KEY_LEN: usize = 128;
@@ -69,20 +72,22 @@ impl SecretKey {
 
 impl Signer for SecretKey {
     fn sign(&self, hash: HashAlgorithm, digest: &[u8]) -> Result<SignatureBytes> {
-        ensure!(
-            ![
-                HashAlgorithm::Md5,
-                HashAlgorithm::Ripemd160,
-                HashAlgorithm::Sha1
-            ]
-            .contains(&hash),
-            "invalid hash algorithm"
-        );
+        hash.ensure_pqc_signature_hash()?;
 
-        // Deterministic SLH-DSA (no added randomness, empty context), as with slh-dsa 0.0.3.
+        // Hedged SLH-DSA (fresh randomness, empty context), as RFC 9980 §6.1.2 and §9.3 specify.
+        let mut opt_rand = [0u8; N];
+        getrandom::fill(&mut opt_rand)
+            .map_err(|e| format_err!("the OS random number generator failed: {}", e))?;
+        self.sign_with_randomizer(digest, &opt_rand)
+    }
+}
+
+impl SecretKey {
+    /// FIPS 205 `slh_sign` with an empty context and the given `opt_rand` (n bytes).
+    fn sign_with_randomizer(&self, digest: &[u8], opt_rand: &[u8; N]) -> Result<SignatureBytes> {
         let sig = self
             .signing_key()
-            .try_sign_with_context(digest, &[], None)
+            .try_sign_with_context(digest, &[], Some(&opt_rand[..]))
             .map_err(|e| format_err!("SLH-DSA signing failed: {:?}", e))?;
         let bytes = sig.to_bytes();
 
@@ -109,15 +114,7 @@ pub fn verify(
     hashed: &[u8],
     sig_bytes: &[u8],
 ) -> Result<()> {
-    ensure!(
-        ![
-            HashAlgorithm::Md5,
-            HashAlgorithm::Ripemd160,
-            HashAlgorithm::Sha1
-        ]
-        .contains(&hash),
-        "invalid hash algorithm"
-    );
+    hash.ensure_pqc_signature_hash()?;
     ensure_eq!(sig_bytes.len(), 29792, "invalid signature length");
 
     let sig = slh_dsa::Signature::<Shake256s>::try_from(sig_bytes)
@@ -150,17 +147,20 @@ mod tests {
         }
     }
 
-    /// A key from a seeded generator, and its signature, are the bytes slh-dsa 0.0.3 made
-    /// (SHA-256 over secret key, public key and signature), so the move to slh-dsa 0.2 changed
-    /// neither key generation nor signing.
+    /// A key from a seeded generator, and its deterministic signature, are the bytes slh-dsa
+    /// 0.0.3 made (SHA-256 over secret key, public key and signature), so the move to slh-dsa 0.2
+    /// changed neither key generation nor the signing algorithm.
     #[test]
     fn same_key_and_signature_as_slh_dsa_0_0_3() {
         use sha2::{Digest, Sha256};
 
         let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
         let public = SlhDsaShake256sPublicParams::from(&key);
+        // The deterministic variant (opt_rand = PK.seed, FIPS 205 §10.2.1) reproduces the bytes
+        // slh-dsa 0.0.3 signed, so the only change since is the fresh randomness.
+        let pk_seed: [u8; N] = public.key.to_bytes()[..N].try_into().unwrap();
         let SignatureBytes::Native(sig) = key
-            .sign(HashAlgorithm::Sha256, b"rpgp golden message")
+            .sign_with_randomizer(b"rpgp golden message", &pk_seed)
             .unwrap()
         else {
             panic!("expected native signature bytes");
@@ -180,5 +180,54 @@ mod tests {
             hex::encode(h.finalize()),
             "70549c6d617b9924c92b91dedae3932bc80974fdcf52e521a9db19fed0aa60a2"
         );
+    }
+
+    /// RFC 9980 §6.1.2: signing is hedged, so two signatures over one message differ, both
+    /// verify, and neither is the deterministic one.
+    #[test]
+    fn hedged_signatures_differ_and_verify() {
+        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
+        let public = SlhDsaShake256sPublicParams::from(&key);
+        let sign = |k: &SecretKey| match k.sign(HashAlgorithm::Sha3_256, b"msg").unwrap() {
+            SignatureBytes::Native(sig) => sig.to_vec(),
+            _ => panic!("expected native signature bytes"),
+        };
+        let (a, b) = (sign(&key), sign(&key));
+        assert_ne!(a, b, "hedged signing must not repeat");
+        let pk_seed: [u8; N] = public.key.to_bytes()[..N].try_into().unwrap();
+        let SignatureBytes::Native(det) = key.sign_with_randomizer(b"msg", &pk_seed).unwrap()
+        else {
+            panic!("expected native signature bytes");
+        };
+        assert_ne!(
+            a,
+            det.to_vec(),
+            "hedged signing must not match the deterministic signature"
+        );
+        for sig in [a, b] {
+            verify(&public.key, HashAlgorithm::Sha3_256, b"msg", &sig).unwrap();
+        }
+    }
+
+    /// RFC 9980 §6.1.3: a digest under 256 bits is refused when signing and when verifying.
+    #[test]
+    fn short_digests_are_refused() {
+        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
+        let public = SlhDsaShake256sPublicParams::from(&key);
+        let SignatureBytes::Native(sig) = key.sign(HashAlgorithm::Sha256, b"msg").unwrap() else {
+            panic!("expected native signature bytes");
+        };
+        for hash in [
+            HashAlgorithm::Sha224,
+            HashAlgorithm::Sha1,
+            HashAlgorithm::Md5,
+            HashAlgorithm::Ripemd160,
+        ] {
+            assert!(key.sign(hash, b"msg").is_err(), "{hash} signed");
+            assert!(
+                verify(&public.key, hash, b"msg", &sig).is_err(),
+                "{hash} verified"
+            );
+        }
     }
 }

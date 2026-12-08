@@ -54,12 +54,11 @@ impl PlainSecret {
         public_params: &PublicParams,
         f: impl FnOnce(&PlainSecretParams) -> T,
     ) -> Result<T> {
-        let out = self
-            .raw
-            .with_open(|raw| PlainSecretParams::from_raw(raw, self.alg, public_params))
-            .map(|p| f(&p));
-        crate::util::burn_stack();
-        out
+        crate::util::burn_after(|| {
+            self.raw
+                .with_open(|raw| PlainSecretParams::from_raw(raw, self.alg, public_params))
+                .map(|p| f(&p))
+        })
     }
 
     fn string_to_key_id(&self) -> u8 {
@@ -121,9 +120,7 @@ impl SecretParams {
         alg: PublicKeyAlgorithm,
         params: &PublicParams,
     ) -> Result<Self> {
-        let params = parse_secret_fields(key_ver, alg, params, data);
-        crate::util::burn_stack();
-        let params = params?;
+        let params = crate::util::burn_after(|| parse_secret_fields(key_ver, alg, params, data))?;
 
         // Version 6 secret keys may only use "S2K Usage" 0, 253 or 254
         //

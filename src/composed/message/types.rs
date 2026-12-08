@@ -968,7 +968,11 @@ impl<'a> Message<'a> {
             } => {
                 // Lets go and find things, with which we can decrypt
                 let decrypt_options = ring.decrypt_options;
-                let (session_key, result) = ring.find_session_key(&esk, abort_early)?;
+                // Unlocking keys and deriving keys from passwords leaves copies of the secrets
+                // on the stack, and the decryptor state built next reuses that stack and is
+                // moved into the heap with its unused space (see `burn_after`).
+                let (session_key, result) =
+                    crate::util::burn_after(|| ring.find_session_key(&esk, abort_early))?;
                 let Some(session_key) = session_key else {
                     return Err(Error::MissingKey);
                 };

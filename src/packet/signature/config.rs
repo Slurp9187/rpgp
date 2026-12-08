@@ -366,6 +366,7 @@ impl SignatureConfig {
             signer.version()
         );
         debug!("signing subkey binding: {self:#?} - {signer:#?} - {signee:#?}");
+        Signature::check_pqc_subkey_binding_hash(&self, signee.algorithm())?;
 
         let mut hasher = self.hash_alg.new_hasher()?;
 

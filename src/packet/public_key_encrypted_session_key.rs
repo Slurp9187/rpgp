@@ -170,6 +170,30 @@ impl PublicKeyEncryptedSessionKey {
         enc: &E,
         anonymous: bool,
     ) -> Result<Self> {
+        // RFC 9980 §4.3.1: a v3 PKESK for an ML-KEM composite MUST use AES-128, AES-192 or AES-256.
+        #[cfg(feature = "pqc")]
+        if matches!(
+            enc.public_params(),
+            PublicParams::MlKem768X25519(_) | PublicParams::MlKem1024X448(_)
+        ) {
+            crate::errors::ensure!(
+                matches!(
+                    alg,
+                    SymmetricKeyAlgorithm::AES128
+                        | SymmetricKeyAlgorithm::AES192
+                        | SymmetricKeyAlgorithm::AES256
+                ),
+                "ML-KEM v3 PKESK requires AES-128, AES-192 or AES-256, not {:?}",
+                alg
+            );
+            ensure_eq!(
+                session_key.len(),
+                alg.key_size(),
+                "session key length does not match {:?}",
+                alg
+            );
+        }
+
         // the symmetric key algorithm, the session key, and a checksum (for some algorithms)
         let data =
             Self::prepare_session_key_for_encryption(Some(alg), session_key, enc.public_params());

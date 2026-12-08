@@ -130,7 +130,5 @@ pub fn decrypt_session_key_with_password(
         });
     }
 
-    let decrypted_key = packet.decrypt(&key);
-    crate::util::burn_stack();
-    decrypted_key
+    crate::util::burn_after(|| packet.decrypt(&key))
 }

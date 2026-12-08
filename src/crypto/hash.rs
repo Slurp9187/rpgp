@@ -205,6 +205,25 @@ impl HashAlgorithm {
         };
         Some(size)
     }
+
+    /// Refuses a hash algorithm that RFC 9980 does not allow for a post-quantum signature.
+    ///
+    /// Every PQ(/T) signature (ML-DSA + EdDSA, SLH-DSA) MUST be made over a message digest of at
+    /// least 256 bits, and a verifier MUST reject one with a smaller digest (RFC 9980 §5.2.3,
+    /// §6.1.3, §9.4). Checked by the signers and verifiers themselves, so no signing path can
+    /// skip it.
+    #[cfg(feature = "pqc")]
+    pub(crate) fn ensure_pqc_signature_hash(self) -> crate::errors::Result<()> {
+        let Some(size) = self.digest_size() else {
+            crate::errors::bail!("hash algorithm {} is not allowed for a PQC signature", self);
+        };
+        crate::errors::ensure!(
+            size * 8 >= 256,
+            "PQC signatures must use a hash algorithm with a digest of at least 256 bits, {} is too short",
+            self
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

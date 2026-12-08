@@ -517,7 +517,7 @@ impl PlainSecretParams {
                     encrypted_session_key: session_key,
                 };
 
-                let key = priv_key.decrypt(data)?.into();
+                let key: RawSessionKey = priv_key.decrypt(data)?.into();
 
                 return match (&typ, *sym_alg) {
                     // We expect `sym_alg` to be set for v3 PKESK, and unset for v6 PKESK
@@ -552,11 +552,14 @@ impl PlainSecretParams {
                     encrypted_session_key: session_key,
                 };
 
-                let key = priv_key.decrypt(data)?.into();
+                let key: RawSessionKey = priv_key.decrypt(data)?.into();
 
                 return match (&typ, *sym_alg) {
                     // We expect `sym_alg` to be set for v3 PKESK, and unset for v6 PKESK
-                    (EskType::V3_4, Some(sym_alg)) => Ok(PlainSessionKey::V3_4 { key, sym_alg }),
+                    (EskType::V3_4, Some(sym_alg)) => {
+                        check_ml_kem_v3_session_key(sym_alg, key.as_ref())?;
+                        Ok(PlainSessionKey::V3_4 { key, sym_alg })
+                    }
                     (EskType::V6, None) => Ok(PlainSessionKey::V6 { key }),
                     _ => bail!("unexpected: sym_alg {:?} for {:?}", sym_alg, typ),
                 };
@@ -587,11 +590,14 @@ impl PlainSecretParams {
                     encrypted_session_key: session_key,
                 };
 
-                let key = priv_key.decrypt(data)?.into();
+                let key: RawSessionKey = priv_key.decrypt(data)?.into();
 
                 return match (&typ, *sym_alg) {
                     // We expect `sym_alg` to be set for v3 PKESK, and unset for v6 PKESK
-                    (EskType::V3_4, Some(sym_alg)) => Ok(PlainSessionKey::V3_4 { key, sym_alg }),
+                    (EskType::V3_4, Some(sym_alg)) => {
+                        check_ml_kem_v3_session_key(sym_alg, key.as_ref())?;
+                        Ok(PlainSessionKey::V3_4 { key, sym_alg })
+                    }
                     (EskType::V6, None) => Ok(PlainSessionKey::V6 { key }),
                     _ => bail!("unexpected: sym_alg {:?} for {:?}", sym_alg, typ),
                 };
@@ -618,7 +624,7 @@ impl PlainSecretParams {
                     encrypted_session_key: session_key,
                 };
 
-                let key = priv_key.decrypt(data)?.into();
+                let key: RawSessionKey = priv_key.decrypt(data)?.into();
 
                 // We expect `algo` to be set for v3 PKESK, and unset for v6 PKESK
                 return if let Some(sym_alg) = *sym_alg {
@@ -872,6 +878,54 @@ pub(crate) fn s2k_usage_aead(
     pub_key.to_writer(&mut ad)?;
 
     Ok((okm, ad))
+}
+
+/// RFC 9980 §4.3.1: in a v3 PKESK for an ML-KEM composite the symmetric algorithm MUST be
+/// AES-128, AES-192 or AES-256, and the receiver MUST check that the unwrapped key's length
+/// matches it and abort if not.
+#[cfg(feature = "pqc")]
+fn check_ml_kem_v3_session_key(sym_alg: SymmetricKeyAlgorithm, key: &[u8]) -> Result<()> {
+    ensure!(
+        matches!(
+            sym_alg,
+            SymmetricKeyAlgorithm::AES128
+                | SymmetricKeyAlgorithm::AES192
+                | SymmetricKeyAlgorithm::AES256
+        ),
+        "ML-KEM v3 PKESK: symmetric algorithm {:?} is not AES",
+        sym_alg
+    );
+    ensure_eq!(
+        key.len(),
+        sym_alg.key_size(),
+        "ML-KEM v3 PKESK: session key length does not match {:?}",
+        sym_alg
+    );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "pqc"))]
+mod ml_kem_v3_session_key_tests {
+    use super::*;
+
+    #[test]
+    fn only_aes_with_a_matching_key_length_is_taken() {
+        for (alg, len) in [
+            (SymmetricKeyAlgorithm::AES128, 16),
+            (SymmetricKeyAlgorithm::AES192, 24),
+            (SymmetricKeyAlgorithm::AES256, 32),
+        ] {
+            check_ml_kem_v3_session_key(alg, &vec![0; len]).unwrap();
+            assert!(check_ml_kem_v3_session_key(alg, &vec![0; len + 8]).is_err());
+        }
+        for alg in [
+            SymmetricKeyAlgorithm::Camellia256,
+            SymmetricKeyAlgorithm::Twofish,
+            SymmetricKeyAlgorithm::CAST5,
+        ] {
+            assert!(check_ml_kem_v3_session_key(alg, &vec![0; alg.key_size()]).is_err());
+        }
+    }
 }
 
 #[cfg(test)]
