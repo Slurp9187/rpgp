@@ -28,7 +28,7 @@ use crate::{
     parsing_reader::BufReadParsing,
     ser::Serialize,
     types::{
-        self, CompressionAlgorithm, Duration, Fingerprint, KeyDetails, KeyId, KeyVersion,
+        self, CompressionAlgorithm, ExpirationDuration, Fingerprint, KeyDetails, KeyId, KeyVersion,
         PacketLength, SignatureBytes, Tag, Timestamp, VerifyingKey,
     },
 };
@@ -859,14 +859,10 @@ impl Signature {
     }
 
     /// If the hashed area contains any KeyExpirationTime subpacket, then this
-    /// returns `Some(Duration)` of the first KeyExpirationTime subpacket encountered.
+    /// returns `Some(ExpirationDuration)` of the first KeyExpirationTime subpacket encountered.
     ///
     /// If the hashed area contains no KeyExpirationTime subpacket, this returns `None`.
-    ///
-    /// (Note that a return value of `Some(Duration(0))` also means that no key expiration time
-    /// applies to the target component. This corresponds to a different wire-format
-    /// representation, but is semantically equivalent to `None`.)
-    pub fn key_expiration_time(&self) -> Option<Duration> {
+    pub fn key_expiration_time(&self) -> Option<ExpirationDuration> {
         self.config().and_then(|h| {
             h.hashed_subpackets().rev().find_map(|p| match &p.data {
                 SubpacketData::KeyExpirationTime(d) => Some(*d),
@@ -875,7 +871,7 @@ impl Signature {
         })
     }
 
-    pub fn signature_expiration_time(&self) -> Option<Duration> {
+    pub fn signature_expiration_time(&self) -> Option<ExpirationDuration> {
         self.config().and_then(|h| {
             h.hashed_subpackets().rev().find_map(|p| match &p.data {
                 SubpacketData::SignatureExpirationTime(d) => Some(*d),
@@ -1333,28 +1329,52 @@ impl KeyFlags {
 
     pub fn set_certify(&mut self, val: bool) {
         self.known.set_certify(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
     pub fn set_encrypt_comms(&mut self, val: bool) {
         self.known.set_encrypt_comms(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
     pub fn set_encrypt_storage(&mut self, val: bool) {
         self.known.set_encrypt_storage(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
     pub fn set_sign(&mut self, val: bool) {
         self.known.set_sign(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
     pub fn set_shared(&mut self, val: bool) {
         self.known.set_shared(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
     pub fn set_authentication(&mut self, val: bool) {
         self.known.set_authentication(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
     #[cfg(feature = "draft-wussler-openpgp-forwarding")]
     pub fn set_draft_decrypt_forwarded(&mut self, val: bool) {
         self.known.set_draft_decrypt_forwarded(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
     pub fn set_group(&mut self, val: bool) {
         self.known.set_group(val);
+        if val && self.original_len < 1 {
+            self.original_len = 1;
+        }
     }
 
     /// Sets reserved flag 0x0004 also known as ADSK flag.
@@ -1365,10 +1385,16 @@ impl KeyFlags {
     /// <https://www.gnupg.org/blog/20230321-adsk.html>
     pub fn set_adsk(&mut self, val: bool) {
         self.known.set_adsk(val);
+        if val && self.original_len < 2 {
+            self.original_len = 2;
+        }
     }
 
     pub fn set_timestamping(&mut self, val: bool) {
         self.known.set_timestamping(val);
+        if val && self.original_len < 2 {
+            self.original_len = 2;
+        }
     }
 
     pub fn certify(&self) -> bool {
@@ -1951,7 +1977,7 @@ mod tests {
         type Strategy = BoxedStrategy<Self>;
 
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
-            proptest::collection::vec(0u8..255, 1..500)
+            proptest::collection::vec(any::<u8>(), 0..500)
                 .prop_map(|v| KeyFlags::try_from_reader(&mut &v[..]).unwrap())
                 .boxed()
         }
@@ -2052,11 +2078,83 @@ pwsJtT3sJB2q5NoA
             prop_assert_eq!(buf.len(), flags.write_len());
         }
 
+        #[cfg_attr(not(feature = "draft-wussler-openpgp-forwarding"), allow(unused_variables))]
         #[test]
-        fn keyflags_packet_roundtrip(flags: KeyFlags) {
+        fn keyflags_packet_roundtrip(
+            mut flags: KeyFlags,
+            certify: Option<bool>,
+            encrypt_comms: Option<bool>,
+            encrypt_storage: Option<bool>,
+            sign: Option<bool>,
+            shared: Option<bool>,
+            authentication: Option<bool>,
+            draft_decrypt_forwarded: Option<bool>,
+            group: Option<bool>,
+            adsk: Option<bool>,
+            timestamping: Option<bool>,
+        ) {
+            if let Some(val) = certify {
+                flags.set_certify(val);
+            }
+            if let Some(val) = encrypt_comms {
+                flags.set_encrypt_comms(val);
+            }
+            if let Some(val) = encrypt_storage {
+                flags.set_encrypt_storage(val);
+            }
+            if let Some(val) = sign {
+                flags.set_sign(val);
+            }
+            if let Some(val) = authentication {
+                flags.set_authentication(val);
+            }
+            #[cfg(feature = "draft-wussler-openpgp-forwarding")]
+            if let Some(val) = draft_decrypt_forwarded {
+                flags.set_draft_decrypt_forwarded(val);
+            }
+            if let Some(val) = group {
+                flags.set_group(val);
+            }
+            if let Some(val) = adsk {
+                flags.set_adsk(val);
+            }
+            if let Some(val) = timestamping {
+                flags.set_timestamping(val);
+            }
+
             let mut buf = Vec::new();
             flags.to_writer(&mut buf).unwrap();
             let new_flags = KeyFlags::try_from_reader(&mut &buf[..]).unwrap();
+
+            if let Some(val) = certify {
+                prop_assert_eq!(new_flags.certify(), val);
+            }
+            if let Some(val) = encrypt_comms {
+                prop_assert_eq!(new_flags.encrypt_comms(), val);
+            }
+            if let Some(val) = encrypt_storage {
+                prop_assert_eq!(new_flags.encrypt_storage(), val);
+            }
+            if let Some(val) = sign {
+                prop_assert_eq!(new_flags.sign(), val);
+            }
+            if let Some(val) = authentication {
+                prop_assert_eq!(new_flags.authentication(), val);
+            }
+            #[cfg(feature = "draft-wussler-openpgp-forwarding")]
+            if let Some(val) = draft_decrypt_forwarded {
+                prop_assert_eq!(new_flags.draft_decrypt_forwarded(), val);
+            }
+            if let Some(val) = group {
+                prop_assert_eq!(new_flags.group(), val);
+            }
+            if let Some(val) = adsk {
+                prop_assert_eq!(new_flags.adsk(), val)
+            }
+            if let Some(val) = timestamping {
+                prop_assert_eq!(new_flags.timestamping(), val);
+            }
+
             prop_assert_eq!(flags, new_flags);
         }
     }

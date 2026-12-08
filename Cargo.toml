@@ -1,6 +1,6 @@
 [package]
 name = "pgp"
-version = "0.21.1"
+version = "0.22.0"
 authors = ["dignifiedquire <dignifiedquire@gmail.com>"]
 description = "OpenPGP implementation in Rust"
 license = "MIT OR Apache-2.0"
@@ -125,8 +125,8 @@ pretty_env_logger = "0.6"
 rand_xorshift = "0.5.0"
 rand = "0.10"
 rayon = "1.10"
-serde = { version = "1.0.217", features = ["derive"] }
-serde_json = "1.0.47"
+serde = { version = "1.0.220", features = ["derive"] }
+serde_json = "1.0.157"
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3.27.0"
 proptest = { version = "1.6.0", features = ["proptest-macro"] }
