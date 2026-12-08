@@ -13,11 +13,13 @@ use pgp::{
         S2kParams, Tag, Timestamp,
     },
 };
-use rsa::{BigUint, RsaPublicKey};
+use rsa::BoxedUint;
 
 /// Returns an unencrypted v4 RSA secret key packet whose primes `p` and `q` are both 7.
 fn rsa_secret_key_with_equal_primes() -> Vec<u8> {
-    let public = RsaPublicKey::new(BigUint::from(49u8), BigUint::from(5u8)).unwrap();
+    let public =
+        rsa::PublicKey::new_with_size_limits(BoxedUint::from(49u8), BoxedUint::from(5u8), 0..=8192)
+            .unwrap();
     let inner = PubKeyInner::new(
         KeyVersion::V4,
         PublicKeyAlgorithm::RSA,
