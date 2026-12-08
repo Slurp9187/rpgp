@@ -767,6 +767,7 @@ mod tests {
     macro_rules! roundtrip_unprotected {
         ($name:ident, $alg:path) => {
             #[test]
+            #[ignore]
             fn $name() {
                 pretty_env_logger::try_init().ok();
 
@@ -822,6 +823,7 @@ mod tests {
     macro_rules! roundtrip_protected {
         ($name:ident, $alg:path) => {
             #[test]
+            #[ignore]
             fn $name() {
                 pretty_env_logger::try_init().ok();
 

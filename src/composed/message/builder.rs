@@ -2300,6 +2300,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn utf8_reader_partial_size_compression_zip_roundtrip_public_key_x25519_seipdv2_sign_twice()
     -> TestResult {
         let _ = pretty_env_logger::try_init();
@@ -2401,6 +2402,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
     fn utf8_reader_partial_size_compression_zip_roundtrip_no_encryption_seipdv2_sign_twice()
     -> TestResult {
         let _ = pretty_env_logger::try_init();

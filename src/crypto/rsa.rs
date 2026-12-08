@@ -1,8 +1,10 @@
+use crypto_bigint::Odd;
 use digest::{Digest, const_oid::AssociatedOid};
 use md5::Md5;
 use rand::CryptoRng;
 use ripemd::Ripemd160;
 use rsa::{
+    BoxedUint,
     pkcs1v15::{Pkcs1v15Encrypt, Signature as RsaSignature, SigningKey, VerifyingKey},
     traits::{PrivateKeyParts, PublicKeyParts},
 };
@@ -78,8 +80,7 @@ impl SecretKey {
         let [p, q, ..] = self.0.primes() else {
             bail!("RSA private key has fewer than two primes");
         };
-        let q = q.as_nz_ref();
-        let u = p.clone().invert_mod(q).expect("invalid prime");
+        let u = compute_u(p, q)?;
 
         Ok((Mpi::from(d), Mpi::from(p), Mpi::from(q), Mpi::from(u)))
     }
@@ -94,17 +95,21 @@ impl SecretKey {
         let [p, q, ..] = self.0.primes() else {
             bail!("RSA private key has fewer than two primes");
         };
-
         let d = self.0.d().to_be_bytes();
-        let q = q.as_nz_ref();
-        let u = p.clone().invert_mod(q).expect("invalid prime");
-
+        let u = compute_u(p, q)?.to_be_bytes();
         let p = p.to_be_bytes();
         let q = q.to_be_bytes();
-        let u = u.to_be_bytes();
 
         Ok((d.to_vec(), p.to_vec(), q.to_vec(), u.to_vec()))
     }
+}
+
+/// Returns `u`, the inverse of `p` modulo `q`.
+fn compute_u(p: &Odd<BoxedUint>, q: &Odd<BoxedUint>) -> Result<BoxedUint> {
+    let q = q.as_nz_ref();
+    p.clone()
+        .invert_mod(q)
+        .ok_or_else(|| format_err!("RSA primes are not coprime"))
 }
 
 impl From<&SecretKey> for RsaPublicParams {
