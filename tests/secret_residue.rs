@@ -71,11 +71,7 @@ unsafe fn scan(ptr: *const u8, len: usize) {
     let block = unsafe { std::slice::from_raw_parts(ptr, len) };
     let count = NEEDLE_COUNT.load(Ordering::Acquire);
     for n in 0..count {
-        let mut needle = [0u8; NEEDLE_LEN];
-        for (i, b) in needle.iter_mut().enumerate() {
-            *b = NEEDLES[n * NEEDLE_LEN + i].load(Ordering::Relaxed);
-        }
-        if contains(block, &needle) {
+        if contains(block, n) {
             HITS.fetch_add(1, Ordering::AcqRel);
             if want_backtrace() {
                 let bt = std::backtrace::Backtrace::force_capture();
@@ -84,22 +80,31 @@ unsafe fn scan(ptr: *const u8, len: usize) {
                     .unwrap()
                     .push(format!("needle {n} in a {len}-byte block:\n{bt}"));
             }
-            needle.fill(0);
             break;
         }
-        needle.fill(0);
     }
     IN_SCAN.with(|f| f.set(false));
 }
 
-fn contains(hay: &[u8], needle: &[u8; NEEDLE_LEN]) -> bool {
+/// Whether needle `n` occurs in `hay`.
+///
+/// Reads the needle from its static one byte at a time and never copies it to the stack: a
+/// copy left there by one scan can reach a later heap block through the padding of a value
+/// moved into it, and would then be reported as the code under test's own residue.
+fn contains(hay: &[u8], n: usize) -> bool {
+    let needle = &NEEDLES[n * NEEDLE_LEN..(n + 1) * NEEDLE_LEN];
+    let first = needle[0].load(Ordering::Relaxed);
     let mut start = 0;
-    while let Some(i) = memchr::memchr(needle[0], &hay[start..]) {
+    while let Some(i) = memchr::memchr(first, &hay[start..]) {
         let at = start + i;
         if hay.len() - at < NEEDLE_LEN {
             return false;
         }
-        if &hay[at..at + NEEDLE_LEN] == needle {
+        if needle
+            .iter()
+            .zip(&hay[at..at + NEEDLE_LEN])
+            .all(|(n, h)| n.load(Ordering::Relaxed) == *h)
+        {
             return true;
         }
         start = at + 1;
