@@ -15,14 +15,14 @@
 use std::ops::Deref;
 
 use rand::CryptoRng;
-use signature::{Signer as _, Verifier};
+use signature::Signer as _;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     crypto::{Signer, hash::HashAlgorithm},
     errors::{Result, bail, ensure, ensure_eq},
     ser::Serialize,
-    types::{Ed25519PublicParams, EddsaLegacyPublicParams, Mpi, SignatureBytes},
+    types::{Ed25519PublicParams, EddsaLegacyPublicParams, Mpi, SecretMpi, SignatureBytes},
 };
 
 const MIN_HASH_LEN_BITS: usize = 256;
@@ -150,7 +150,7 @@ impl Serialize for SecretKey {
     fn to_writer<W: std::io::Write>(&self, writer: &mut W) -> Result<()> {
         match self.mode {
             Mode::EdDSALegacy => {
-                Mpi::from_slice(&self.secret.as_bytes()[..]).to_writer(writer)?;
+                SecretMpi::from_slice(self.secret.as_bytes()).to_writer(writer)?;
             }
             Mode::Ed25519 => {
                 let x = self.as_bytes();
@@ -163,7 +163,7 @@ impl Serialize for SecretKey {
 
     fn write_len(&self) -> usize {
         match self.mode {
-            Mode::EdDSALegacy => Mpi::from_slice(self.secret.as_bytes()).write_len(),
+            Mode::EdDSALegacy => SecretMpi::from_slice(self.secret.as_bytes()).write_len(),
             Mode::Ed25519 => KEY_LEN,
         }
     }
@@ -187,16 +187,34 @@ pub fn verify(
 
     let sig = sig_bytes.try_into()?;
 
-    Ok(key.verify(hashed, &sig)?)
+    Ok(key.verify_strict(hashed, &sig)?)
 }
 
 #[cfg(test)]
 mod tests {
+    use curve25519_dalek::{
+        Scalar, constants::ED25519_BASEPOINT_POINT, edwards::EdwardsPoint, traits::Identity,
+    };
     use proptest::prelude::*;
+
+    use super::*;
 
     prop_compose! {
         pub fn key_gen()(bytes: [u8; 32]) -> ed25519_dalek::SigningKey {
             ed25519_dalek::SigningKey::from_bytes(&bytes)
+        }
+    }
+
+    #[test]
+    fn test_verify_rejects_identity_key() {
+        let identity = EdwardsPoint::identity().compress();
+        let key = ed25519_dalek::VerifyingKey::from_bytes(identity.as_bytes()).unwrap();
+        let s = Scalar::from(12345678901234567890u64);
+        let mut sig = (ED25519_BASEPOINT_POINT * s).compress().to_bytes().to_vec();
+        sig.extend_from_slice(s.as_bytes());
+
+        for hashed in [[0u8; 32], [0xAB; 32]] {
+            assert!(verify(&key, HashAlgorithm::Sha256, &hashed, &sig).is_err());
         }
     }
 }

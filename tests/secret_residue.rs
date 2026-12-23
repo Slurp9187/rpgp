@@ -21,7 +21,6 @@ use std::{
     },
 };
 
-use chacha20::ChaCha8Rng;
 use pgp::{
     composed::{
         Deserializable, DetachedSignature, EncryptionCaps, KeyType, MessageBuilder,
@@ -32,6 +31,7 @@ use pgp::{
     types::{KeyVersion, Password, PlainSecretParams, S2kParams, StringToKey},
 };
 use rand::SeedableRng;
+use rand::rngs::ChaCha8Rng;
 
 // ---------------------------------------------------------------------------------------------
 // The recording allocator

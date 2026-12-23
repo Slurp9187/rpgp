@@ -36,9 +36,15 @@ mod slh_dsa_shake128s;
 mod slh_dsa_shake256s;
 
 pub use self::{
-    dsa::DsaPublicParams, ecdh::EcdhPublicParams, ecdsa::EcdsaPublicParams,
-    ed448::Ed448PublicParams, ed25519::Ed25519PublicParams, eddsa_legacy::EddsaLegacyPublicParams,
-    elgamal::ElgamalPublicParams, rsa::RsaPublicParams, x448::X448PublicParams,
+    dsa::DsaPublicParams,
+    ecdh::{EcdhPublicParams, EcdhPublicParamsCurve},
+    ecdsa::EcdsaPublicParams,
+    ed448::Ed448PublicParams,
+    ed25519::Ed25519PublicParams,
+    eddsa_legacy::EddsaLegacyPublicParams,
+    elgamal::ElgamalPublicParams,
+    rsa::RsaPublicParams,
+    x448::X448PublicParams,
     x25519::X25519PublicParams,
 };
 #[cfg(feature = "pqc")]
@@ -236,9 +242,12 @@ impl PublicParams {
             PublicParams::ECDSA(
                 EcdsaPublicParams::P256 { .. }
                 | EcdsaPublicParams::Secp256k1 { .. }
+                | EcdsaPublicParams::BrainpoolP256 { .. }
                 | EcdsaPublicParams::Unsupported { .. },
             ) => HashAlgorithm::Sha256,
-            PublicParams::ECDSA(EcdsaPublicParams::P384 { .. }) => HashAlgorithm::Sha384,
+            PublicParams::ECDSA(
+                EcdsaPublicParams::P384 { .. } | EcdsaPublicParams::BrainpoolP384 { .. },
+            ) => HashAlgorithm::Sha384,
             PublicParams::ECDSA(EcdsaPublicParams::P521 { .. }) => HashAlgorithm::Sha512,
 
             PublicParams::Ed448(_) => HashAlgorithm::Sha3_512,

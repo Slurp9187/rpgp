@@ -300,8 +300,8 @@ fn parse_secret_fields<B: BufRead>(
 
 #[cfg(test)]
 mod held_secret_tests {
-    use chacha20::ChaCha8Rng;
     use rand::SeedableRng;
+    use rand::rngs::ChaCha8Rng;
 
     use super::*;
     use crate::{

@@ -222,6 +222,12 @@ impl Signature {
         }
     }
 
+    /// Marks this signature as unknown, so it never verifies.
+    pub(crate) fn into_unknown(self) -> Self {
+        let version = self.version();
+        Self::unknown(self.packet_header, version, Bytes::new())
+    }
+
     pub fn from_config(
         config: SignatureConfig,
         signed_hash_value: [u8; 2],
@@ -451,7 +457,7 @@ impl Signature {
         Ok(())
     }
 
-    /// RFC 9980 §7.2: a Subkey Binding Signature (type ID 0x18) over a subkey of an algorithm
+    /// RFC 9980 sec. 7.2: a Subkey Binding Signature (type ID 0x18) over a subkey of an algorithm
     /// RFC 9980 defines MUST NOT be made with MD5, SHA-1 or RIPEMD-160, and a receiving
     /// implementation MUST treat one as invalid. This holds whatever the primary key's algorithm.
     pub(crate) fn check_pqc_subkey_binding_hash(
@@ -2160,12 +2166,12 @@ pwsJtT3sJB2q5NoA
     }
 }
 
-/// RFC 9980 §7.2: a subkey binding over a PQC subkey must not use MD5, SHA-1 or RIPEMD-160,
+/// RFC 9980 sec. 7.2: a subkey binding over a PQC subkey must not use MD5, SHA-1 or RIPEMD-160,
 /// whatever the primary key's algorithm; a receiver treats one as invalid.
 #[cfg(all(test, feature = "pqc"))]
 mod pqc_subkey_binding_tests {
-    use chacha20::ChaCha8Rng;
     use rand::SeedableRng;
+    use rand::rngs::ChaCha8Rng;
     use smallvec::smallvec;
 
     use super::*;
@@ -2176,7 +2182,7 @@ mod pqc_subkey_binding_tests {
     };
 
     /// A v4 RSA primary key, which can still sign with SHA-1, with a v4 ML-KEM-768+X25519
-    /// subkey (RFC 9980 §3.5 allows it).
+    /// subkey (RFC 9980 sec. 3.5 allows it).
     fn v4_key_with_ml_kem_subkey() -> crate::composed::SignedSecretKey {
         SecretKeyParamsBuilder::default()
             .version(KeyVersion::V4)

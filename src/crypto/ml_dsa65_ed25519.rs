@@ -1,6 +1,6 @@
 use ml_dsa::MlDsa65;
 use rand::CryptoRng;
-use signature::{Signer as _, Verifier};
+use signature::Signer as _;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{
@@ -78,8 +78,8 @@ impl Signer for SecretKey {
         let ed25519_sig = self.ed25519.sign(digest);
         let mut bytes = ed25519_sig.to_bytes().to_vec();
 
-        // Hedged ML-DSA.Sign with fresh randomness, as RFC 9980 §5.2 specifies; the deterministic
-        // variant gives up the side-channel resistance §9.3 describes.
+        // Hedged ML-DSA.Sign with fresh randomness, as RFC 9980 sec. 5.2 specifies; the deterministic
+        // variant gives up the side-channel resistance sec. 9.3 describes.
         let ml_dsa_sig = self
             .ml_dsa
             .expanded_key()
@@ -119,7 +119,7 @@ pub fn verify(
         bail!("invalid signature length");
     };
     let ed_sig = ed25519_dalek::Signature::try_from(ed_bytes)?;
-    ed_key.verify(hashed, &ed_sig)?;
+    ed_key.verify_strict(hashed, &ed_sig)?;
 
     let ml_sig = ml_dsa::Signature::<MlDsa65>::try_from(ml_bytes)
         .map_err(|_| format_err!("invalid ML-DSA signature encoding"))?;
@@ -133,9 +133,11 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
-    use chacha20::ChaCha8Rng;
+    use curve25519_dalek::{
+        Scalar, constants::ED25519_BASEPOINT_POINT, edwards::EdwardsPoint, traits::Identity,
+    };
     use proptest::prelude::*;
-    use rand::SeedableRng;
+    use rand::{SeedableRng, rngs::ChaCha8Rng};
 
     use super::*;
 
@@ -151,6 +153,27 @@ mod tests {
                 })
                 .boxed()
         }
+    }
+
+    #[test]
+    fn test_verify_rejects_identity_ed25519_key() {
+        let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(0));
+        let identity = EdwardsPoint::identity().compress();
+        let ed_key = ed25519_dalek::VerifyingKey::from_bytes(identity.as_bytes()).unwrap();
+        let hashed = [0xAB; 32];
+        let s = Scalar::from(12345678901234567890u64);
+        let mut sig = (ED25519_BASEPOINT_POINT * s).compress().to_bytes().to_vec();
+        sig.extend_from_slice(s.as_bytes());
+        sig.extend_from_slice(&key.ml_dsa.sign(&hashed).encode());
+
+        let result = verify(
+            &ed_key,
+            key.ml_dsa_verifying_key(),
+            HashAlgorithm::Sha256,
+            &hashed,
+            &sig,
+        );
+        assert!(result.is_err());
     }
 
     /// A composite signature made by rPGP 0.21.0 with ml-dsa 0.0.4, from fixed key bytes over a
@@ -212,7 +235,7 @@ mod tests {
         }
     }
 
-    /// RFC 9980 §5.2.3: a digest under 256 bits is refused when signing and when verifying.
+    /// RFC 9980 sec. 5.2.3: a digest under 256 bits is refused when signing and when verifying.
     #[test]
     fn short_digests_are_refused() {
         let key = fixture_key();

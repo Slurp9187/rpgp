@@ -14,7 +14,11 @@ use crate::{
     },
     errors::{Error, Result, bail, ensure, ensure_eq, unsupported_err},
     ser::Serialize,
-    types::{EcdhPublicParams, Mpi, PkeskBytes, ecdh::EcdhKdfType, pad_key},
+    types::{
+        EcdhPublicParams, Mpi, PkeskBytes, SecretMpi,
+        ecdh::{EcdhKdfType, EcdhPublicParamsCurve},
+        pad_key,
+    },
 };
 
 /// 20 octets representing "Anonymous Sender    ".
@@ -108,6 +112,20 @@ pub enum SecretKey {
         secret: p521::SecretKey,
     },
 
+    /// ECDH with Brainpool P256
+    BrainpoolP256 {
+        #[debug("..")]
+        #[cfg_attr(test, proptest(strategy = "tests::key_bp256_gen()"))]
+        secret: bp256::r1::SecretKey,
+    },
+
+    /// ECDH with Brainpool P384
+    BrainpoolP384 {
+        #[debug("..")]
+        #[cfg_attr(test, proptest(strategy = "tests::key_bp384_gen()"))]
+        secret: bp384::r1::SecretKey,
+    },
+
     #[cfg_attr(test, proptest(skip))]
     Unsupported {
         #[zeroize(skip)]
@@ -127,35 +145,39 @@ impl TryFrom<&SecretKey> for EcdhPublicParams {
         let hash = curve.hash_algo()?;
         let alg_sym = curve.sym_algo()?;
 
-        match value {
-            SecretKey::Curve25519Legacy(key) => Ok(Self::Curve25519Legacy {
+        let curve_params = match value {
+            SecretKey::Curve25519Legacy(key) => EcdhPublicParamsCurve::Curve25519Legacy {
                 p: PublicKey::from(&key.0),
-                hash,
-                alg_sym,
-                ecdh_kdf_type: EcdhKdfType::Native,
-            }),
-            SecretKey::P256 { secret } => Ok(Self::P256 {
+            },
+            SecretKey::P256 { secret } => EcdhPublicParamsCurve::P256 {
                 p: secret.public_key(),
-                hash,
-                alg_sym,
-            }),
-            SecretKey::P384 { secret } => Ok(Self::P384 {
+            },
+            SecretKey::P384 { secret } => EcdhPublicParamsCurve::P384 {
                 p: secret.public_key(),
-                hash,
-                alg_sym,
-            }),
-            SecretKey::P521 { secret } => Ok(Self::P521 {
+            },
+            SecretKey::P521 { secret } => EcdhPublicParamsCurve::P521 {
                 p: secret.public_key(),
-                hash,
-                alg_sym,
-            }),
+            },
+            SecretKey::BrainpoolP256 { secret } => EcdhPublicParamsCurve::Brainpool256 {
+                p: secret.public_key(),
+            },
+            SecretKey::BrainpoolP384 { secret } => EcdhPublicParamsCurve::Brainpool384 {
+                p: secret.public_key(),
+            },
             SecretKey::Unsupported { curve, .. } => {
                 bail!(
                     "Can't transform ecdh::SecretKey ({:?}) into EcdhPublicParams",
                     curve
                 )
             }
-        }
+        };
+
+        Ok(Self {
+            curve_params,
+            hash,
+            alg_sym,
+            ecdh_kdf_type: EcdhKdfType::Native,
+        })
     }
 }
 
@@ -179,31 +201,39 @@ impl SecretKey {
                 let secret = p521::SecretKey::generate_from_rng(rng);
                 Ok(SecretKey::P521 { secret })
             }
+            ECCCurve::BrainpoolP256r1 => {
+                let secret = bp256::r1::SecretKey::generate_from_rng(rng);
+                Ok(SecretKey::BrainpoolP256 { secret })
+            }
+            ECCCurve::BrainpoolP384r1 => {
+                let secret = bp384::r1::SecretKey::generate_from_rng(rng);
+                Ok(SecretKey::BrainpoolP384 { secret })
+            }
             _ => unsupported_err!("curve {:?} for ECDH", curve),
         }
     }
 
-    pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: Mpi) -> Result<Self> {
-        match pub_params {
-            EcdhPublicParams::Curve25519Legacy { .. } => {
+    pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: SecretMpi) -> Result<Self> {
+        match &pub_params.curve_params {
+            EcdhPublicParamsCurve::Curve25519Legacy { .. } => {
                 let key = Curve25519Legacy::try_from_bytes_rev(d.as_ref())?;
                 Ok(SecretKey::Curve25519Legacy(key))
             }
-            EcdhPublicParams::P256 { .. } => {
+            EcdhPublicParamsCurve::P256 { .. } => {
                 const SIZE: usize = ECCCurve::P256.secret_key_length();
                 let raw = pad_key::<SIZE>(d.as_ref())?;
                 let secret = elliptic_curve::SecretKey::<p256::NistP256>::from_bytes(&raw.into())?;
 
                 Ok(SecretKey::P256 { secret })
             }
-            EcdhPublicParams::P384 { .. } => {
+            EcdhPublicParamsCurve::P384 { .. } => {
                 const SIZE: usize = ECCCurve::P384.secret_key_length();
                 let raw = pad_key::<SIZE>(d.as_ref())?;
                 let secret = elliptic_curve::SecretKey::<p384::NistP384>::from_bytes(&raw.into())?;
 
                 Ok(SecretKey::P384 { secret })
             }
-            EcdhPublicParams::P521 { .. } => {
+            EcdhPublicParamsCurve::P521 { .. } => {
                 const SIZE: usize = ECCCurve::P521.secret_key_length();
                 let raw = pad_key::<SIZE>(d.as_ref())?;
                 let arr = Array::<u8, cipher::typenum::U66>::from(raw);
@@ -211,30 +241,48 @@ impl SecretKey {
 
                 Ok(SecretKey::P521 { secret })
             }
-            EcdhPublicParams::Brainpool256 { .. }
-            | EcdhPublicParams::Brainpool384 { .. }
-            | EcdhPublicParams::Brainpool512 { .. }
-            | EcdhPublicParams::Unsupported { .. } => {
-                let curve = pub_params.curve();
+            EcdhPublicParamsCurve::Brainpool256 { .. } => {
+                const SIZE: usize = ECCCurve::BrainpoolP256r1.secret_key_length();
+                let raw = pad_key::<SIZE>(d.as_ref())?;
+                let secret = elliptic_curve::SecretKey::<bp256::r1::BrainpoolP256r1>::from_bytes(
+                    &raw.into(),
+                )?;
+
+                Ok(SecretKey::BrainpoolP256 { secret })
+            }
+            EcdhPublicParamsCurve::Brainpool384 { .. } => {
+                const SIZE: usize = ECCCurve::BrainpoolP384r1.secret_key_length();
+                let raw = pad_key::<SIZE>(d.as_ref())?;
+                let secret = elliptic_curve::SecretKey::<bp384::r1::BrainpoolP384r1>::from_bytes(
+                    &raw.into(),
+                )?;
+
+                Ok(SecretKey::BrainpoolP384 { secret })
+            }
+            EcdhPublicParamsCurve::Brainpool512 { .. }
+            | EcdhPublicParamsCurve::Unsupported { .. } => {
+                let curve = pub_params.curve_params.curve();
                 let mpi_data = BytesMut::from(d.as_ref());
                 Ok(SecretKey::Unsupported { curve, mpi_data })
             }
         }
     }
 
-    fn to_mpi(&self) -> Mpi {
+    fn to_mpi(&self) -> SecretMpi {
         match self {
             Self::Curve25519Legacy(key) => {
                 let bytes = key.to_bytes_rev();
 
                 // create scalar and reverse to little endian
                 // https://www.rfc-editor.org/rfc/rfc9580.html#name-curve25519legacy-ecdh-secre
-                Mpi::from_raw(bytes.to_vec())
+                SecretMpi::from_raw(&bytes)
             }
-            Self::P256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::P384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::P521 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::Unsupported { mpi_data, .. } => Mpi::from_raw(mpi_data.to_vec()),
+            Self::P256 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::P384 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::P521 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::BrainpoolP256 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::BrainpoolP384 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::Unsupported { mpi_data, .. } => SecretMpi::from_raw(mpi_data),
         }
     }
 
@@ -244,6 +292,8 @@ impl SecretKey {
             Self::P256 { .. } => ECCCurve::P256,
             Self::P384 { .. } => ECCCurve::P384,
             Self::P521 { .. } => ECCCurve::P521,
+            Self::BrainpoolP256 { .. } => ECCCurve::BrainpoolP256r1,
+            Self::BrainpoolP384 { .. } => ECCCurve::BrainpoolP384r1,
             Self::Unsupported { curve, .. } => curve.clone(),
         }
     }
@@ -255,6 +305,8 @@ impl SecretKey {
             Self::P256 { secret, .. } => secret.to_bytes().to_vec(),
             Self::P384 { secret, .. } => secret.to_bytes().to_vec(),
             Self::P521 { secret, .. } => secret.to_bytes().to_vec(),
+            Self::BrainpoolP256 { secret, .. } => secret.to_bytes().to_vec(),
+            Self::BrainpoolP384 { secret, .. } => secret.to_bytes().to_vec(),
             Self::Unsupported { mpi_data, .. } => mpi_data.to_vec(),
         }
     }
@@ -331,6 +383,12 @@ impl Decryptor for SecretKey {
             SecretKey::P521 { secret, .. } => {
                 derive_shared_secret_decryption::<p521::NistP521>(data.public_point, secret, 133)?
             }
+            SecretKey::BrainpoolP256 { secret, .. } => derive_shared_secret_decryption::<
+                bp256::r1::BrainpoolP256r1,
+            >(data.public_point, secret, 65)?,
+            SecretKey::BrainpoolP384 { secret, .. } => derive_shared_secret_decryption::<
+                bp384::r1::BrainpoolP384r1,
+            >(data.public_point, secret, 97)?,
             SecretKey::Unsupported { curve, .. } => {
                 bail!("unsupported ECDH curve {:?}", curve);
             }
@@ -606,19 +664,14 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
         MAX_SIZE
     );
 
-    let (encoded_public, shared_secret, hash, alg_sym) = match params {
-        EcdhPublicParams::Curve25519Legacy {
-            p,
-            hash,
-            alg_sym,
-            ecdh_kdf_type,
-        } => {
-            ensure_eq!(
-                ecdh_kdf_type,
-                &EcdhKdfType::Native,
-                "ecdh_kdf_type must be Native"
-            );
+    ensure_eq!(
+        params.ecdh_kdf_type,
+        EcdhKdfType::Native,
+        "ecdh_kdf_type must be Native"
+    );
 
+    let (encoded_public, shared_secret, hash, alg_sym) = match &params.curve_params {
+        EcdhPublicParamsCurve::Curve25519Legacy { p } => {
             let their_public = p;
             let mut our_secret_key_bytes =
                 Zeroizing::new([0u8; ECCCurve::Curve25519Legacy.secret_key_length()]);
@@ -639,21 +692,31 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
             (
                 encoded_public,
                 Zeroizing::new(shared_secret.as_bytes().to_vec()),
-                hash,
-                alg_sym,
+                params.hash,
+                params.alg_sym,
             )
         }
-        EcdhPublicParams::P256 { p, hash, alg_sym } => {
+        EcdhPublicParamsCurve::P256 { p } => {
             let (public, secret) = derive_shared_secret_encryption::<p256::NistP256, R>(rng, p)?;
-            (public, secret, hash, alg_sym)
+            (public, secret, params.hash, params.alg_sym)
         }
-        EcdhPublicParams::P384 { p, hash, alg_sym } => {
+        EcdhPublicParamsCurve::P384 { p } => {
             let (public, secret) = derive_shared_secret_encryption::<p384::NistP384, R>(rng, p)?;
-            (public, secret, hash, alg_sym)
+            (public, secret, params.hash, params.alg_sym)
         }
-        EcdhPublicParams::P521 { p, hash, alg_sym } => {
+        EcdhPublicParamsCurve::P521 { p } => {
             let (public, secret) = derive_shared_secret_encryption::<p521::NistP521, R>(rng, p)?;
-            (public, secret, hash, alg_sym)
+            (public, secret, params.hash, params.alg_sym)
+        }
+        EcdhPublicParamsCurve::Brainpool256 { p } => {
+            let (public, secret) =
+                derive_shared_secret_encryption::<bp256::BrainpoolP256r1, R>(rng, p)?;
+            (public, secret, params.hash, params.alg_sym)
+        }
+        EcdhPublicParamsCurve::Brainpool384 { p } => {
+            let (public, secret) =
+                derive_shared_secret_encryption::<bp384::BrainpoolP384r1, R>(rng, p)?;
+            (public, secret, params.hash, params.alg_sym)
         }
         _ => unsupported_err!("{:?} for ECDH", params),
     };
@@ -661,17 +724,22 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
     // Implementations MUST NOT use MD5, SHA-1, or RIPEMD-160 as a hash function in an ECDH KDF.
     // (See https://www.rfc-editor.org/rfc/rfc9580.html#section-9.5-3)
     ensure!(
-        *hash != HashAlgorithm::Md5
-            && *hash != HashAlgorithm::Sha1
-            && *hash != HashAlgorithm::Ripemd160,
+        hash != HashAlgorithm::Md5
+            && hash != HashAlgorithm::Sha1
+            && hash != HashAlgorithm::Ripemd160,
         "{:?} is not a legal hash function for ECDH KDF",
         hash
     );
 
-    let param = build_ecdh_param(&params.curve().oid(), *alg_sym, *hash, fingerprint);
+    let param = build_ecdh_param(
+        &params.curve_params.curve().oid(),
+        alg_sym,
+        hash,
+        fingerprint,
+    );
 
     // Perform key derivation
-    let z = Zeroizing::new(kdf(*hash, &shared_secret, alg_sym.key_size(), &param)?);
+    let z = Zeroizing::new(kdf(hash, &shared_secret, alg_sym.key_size(), &param)?);
 
     // Pad plaintext
     let plain_padded = pad(plain);
@@ -716,10 +784,9 @@ where
 mod tests {
     use std::fs;
 
-    use chacha20::ChaCha20Rng;
     use elliptic_curve::Generate;
     use proptest::prelude::*;
-    use rand::{Rng, SeedableRng};
+    use rand::{Rng, SeedableRng, rngs::ChaCha20Rng};
 
     use super::*;
     use crate::{
@@ -729,8 +796,10 @@ mod tests {
 
     #[test]
     fn encrypt_to_small_order_point_fails() {
-        let params = EcdhPublicParams::Curve25519Legacy {
-            p: PublicKey::from([0u8; 32]),
+        let params = EcdhPublicParams {
+            curve_params: EcdhPublicParamsCurve::Curve25519Legacy {
+                p: PublicKey::from([0u8; 32]),
+            },
             hash: HashAlgorithm::Sha256,
             alg_sym: SymmetricKeyAlgorithm::AES128,
             ecdh_kdf_type: EcdhKdfType::Native,
@@ -924,28 +993,42 @@ mod tests {
 
     prop_compose! {
         pub fn key_p256_gen()(seed: u64) -> p256::SecretKey {
-            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
              p256::SecretKey::generate_from_rng(&mut rng)
         }
     }
 
     prop_compose! {
         pub fn key_p384_gen()(seed: u64) -> p384::SecretKey {
-            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
             p384::SecretKey::generate_from_rng(&mut rng)
         }
     }
 
     prop_compose! {
         pub fn key_p521_gen()(seed: u64) -> p521::SecretKey {
-            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
             p521::SecretKey::generate_from_rng(&mut rng)
         }
     }
 
     prop_compose! {
+        pub fn key_bp256_gen()(seed: u64) -> bp256::r1::SecretKey {
+            let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
+             bp256::r1::SecretKey::generate_from_rng(&mut rng)
+        }
+    }
+
+    prop_compose! {
+        pub fn key_bp384_gen()(seed: u64) -> bp384::r1::SecretKey {
+            let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
+            bp384::r1::SecretKey::generate_from_rng(&mut rng)
+        }
+    }
+
+    prop_compose! {
         pub fn key_k256_gen()(seed: u64) -> k256::SecretKey {
-            let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+            let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
             k256::SecretKey::generate_from_rng(&mut rng)
         }
     }
@@ -957,7 +1040,7 @@ mod tests {
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             any::<u64>()
                 .prop_map(|seed| {
-                    let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+                    let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
                     Curve25519Legacy::generate(&mut rng)
                 })
                 .boxed()

@@ -170,7 +170,7 @@ impl PublicKeyEncryptedSessionKey {
         enc: &E,
         anonymous: bool,
     ) -> Result<Self> {
-        // RFC 9980 §4.3.1: a v3 PKESK for an ML-KEM composite MUST use AES-128, AES-192 or AES-256.
+        // RFC 9980 sec. 4.3.1: a v3 PKESK for an ML-KEM composite MUST use AES-128, AES-192 or AES-256.
         #[cfg(feature = "pqc")]
         if matches!(
             enc.public_params(),
@@ -335,7 +335,7 @@ impl PublicKeyEncryptedSessionKey {
         forwardee: &K,
         proxy_parameter: crate::types::ForwardingProxyParameter,
     ) -> Result<Self> {
-        use crate::types::{EcdhKdfType, EcdhPublicParams, Mpi};
+        use crate::types::{EcdhKdfType, Mpi, ecdh::EcdhPublicParamsCurve};
 
         let PublicKeyEncryptedSessionKey::V3 {
             packet_header,
@@ -355,9 +355,13 @@ impl PublicKeyEncryptedSessionKey {
         );
 
         // Check that the forwardee key uses ECDH/curve 25519
-        let PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { ecdh_kdf_type, .. }) =
-            forwardee.public_params()
-        else {
+        let ecdh_kdf_type = if let PublicParams::ECDH(ecdh) = forwardee.public_params()
+            && matches!(
+                ecdh.curve_params,
+                EcdhPublicParamsCurve::Curve25519Legacy { .. }
+            ) {
+            ecdh.ecdh_kdf_type
+        } else {
             bail!("Only forwardees using ECDH/Curve25519 are supported right now");
         };
 

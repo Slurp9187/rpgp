@@ -102,8 +102,8 @@ impl Signer for SecretKey {
 
         let ed448_sig = self.ed448.sign(digest);
         let mut bytes = ed448_sig.to_bytes().to_vec();
-        // Hedged ML-DSA.Sign with fresh randomness, as RFC 9980 §5.2 specifies; the deterministic
-        // variant gives up the side-channel resistance §9.3 describes.
+        // Hedged ML-DSA.Sign with fresh randomness, as RFC 9980 sec. 5.2 specifies; the deterministic
+        // variant gives up the side-channel resistance sec. 9.3 describes.
         let ml_dsa_sig = self
             .ml_dsa
             .expanded_key()
@@ -144,9 +144,8 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
-    use chacha20::ChaCha8Rng;
     use proptest::prelude::*;
-    use rand::SeedableRng;
+    use rand::{SeedableRng, rngs::ChaCha8Rng};
 
     use super::*;
 
@@ -223,7 +222,7 @@ mod tests {
         }
     }
 
-    /// RFC 9980 §5.2.3: a digest under 256 bits is refused when signing and when verifying.
+    /// RFC 9980 sec. 5.2.3: a digest under 256 bits is refused when signing and when verifying.
     #[test]
     fn short_digests_are_refused() {
         let key = fixture_key();
