@@ -30,8 +30,7 @@ use pgp::{
     ser::Serialize,
     types::{KeyVersion, Password, PlainSecretParams, S2kParams, StringToKey},
 };
-use rand::SeedableRng;
-use rand::rngs::ChaCha8Rng;
+use rand::{SeedableRng, rngs::ChaCha8Rng};
 
 // ---------------------------------------------------------------------------------------------
 // The recording allocator

@@ -2170,8 +2170,7 @@ pwsJtT3sJB2q5NoA
 /// whatever the primary key's algorithm; a receiver treats one as invalid.
 #[cfg(all(test, feature = "pqc"))]
 mod pqc_subkey_binding_tests {
-    use rand::SeedableRng;
-    use rand::rngs::ChaCha8Rng;
+    use rand::{SeedableRng, rngs::ChaCha8Rng};
     use smallvec::smallvec;
 
     use super::*;
