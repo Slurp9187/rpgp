@@ -74,7 +74,7 @@ impl Signer for SecretKey {
     fn sign(&self, hash: HashAlgorithm, digest: &[u8]) -> Result<SignatureBytes> {
         hash.ensure_pqc_signature_hash()?;
 
-        // Hedged SLH-DSA (fresh randomness, empty context), as RFC 9980 §6.1.2 and §9.3 specify.
+        // Hedged SLH-DSA (fresh randomness, empty context), as RFC 9980 sec. 6.1.2 and sec. 9.3 specify.
         let mut opt_rand = [0u8; N];
         getrandom::fill(&mut opt_rand)
             .map_err(|e| format_err!("the OS random number generator failed: {}", e))?;
@@ -127,9 +127,8 @@ pub fn verify(
 
 #[cfg(test)]
 mod tests {
-    use chacha20::ChaCha8Rng;
     use proptest::prelude::*;
-    use rand::SeedableRng;
+    use rand::{SeedableRng, rngs::ChaCha8Rng};
 
     use super::*;
 
@@ -156,7 +155,7 @@ mod tests {
 
         let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));
         let public = SlhDsaShake256sPublicParams::from(&key);
-        // The deterministic variant (opt_rand = PK.seed, FIPS 205 §10.2.1) reproduces the bytes
+        // The deterministic variant (opt_rand = PK.seed, FIPS 205 sec. 10.2.1) reproduces the bytes
         // slh-dsa 0.0.3 signed, so the only change since is the fresh randomness.
         let pk_seed: [u8; N] = public.key.to_bytes()[..N].try_into().unwrap();
         let SignatureBytes::Native(sig) = key
@@ -182,7 +181,7 @@ mod tests {
         );
     }
 
-    /// RFC 9980 §6.1.2: signing is hedged, so two signatures over one message differ, both
+    /// RFC 9980 sec. 6.1.2: signing is hedged, so two signatures over one message differ, both
     /// verify, and neither is the deterministic one.
     #[test]
     fn hedged_signatures_differ_and_verify() {
@@ -209,7 +208,7 @@ mod tests {
         }
     }
 
-    /// RFC 9980 §6.1.3: a digest under 256 bits is refused when signing and when verifying.
+    /// RFC 9980 sec. 6.1.3: a digest under 256 bits is refused when signing and when verifying.
     #[test]
     fn short_digests_are_refused() {
         let key = SecretKey::generate(&mut ChaCha8Rng::seed_from_u64(7));

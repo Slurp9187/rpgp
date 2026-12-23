@@ -9,7 +9,7 @@ use buffer_redux::BufReader;
 use log::debug;
 
 use crate::{
-    armor::{self, BlockType, DearmorOptions, Headers, header_parser, read_from_buf},
+    armor::{self, BlockType, DearmorOptions, Headers, read_header_from_buf},
     composed::ArmorOptions,
     crypto::hash::HashAlgorithm,
     errors::{InvalidInputSnafu, Result, bail, ensure, ensure_eq, format_err},
@@ -179,7 +179,7 @@ where {
         debug!("parsing cleartext message");
         // Headers
         let (typ, headers, has_leading_data) =
-            read_from_buf(&mut b, "cleartext header", opt.limit, header_parser)?;
+            read_header_from_buf(&mut b, "cleartext header", opt.limit)?;
         ensure_eq!(typ, BlockType::CleartextMessage, "unexpected block type");
         ensure!(
             !has_leading_data,
@@ -422,8 +422,7 @@ fn read_cleartext_body<B: BufRead>(b: &mut B) -> Result<(String, String)> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use chacha20::ChaCha8Rng;
-    use rand::SeedableRng;
+    use rand::{SeedableRng, rngs::ChaCha8Rng};
 
     use super::*;
     use crate::composed::{Any, Deserializable, SignedPublicKey, SignedSecretKey};
@@ -530,6 +529,22 @@ mod tests {
         assert_eq!(msg.signatures().len(), 1);
 
         roundtrip(&data, &msg, &headers);
+    }
+
+    #[test]
+    fn test_cleartext_hash_header_split_across_reads() {
+        let data = std::fs::read_to_string("./tests/unit-tests/cleartext-msg-01.asc").unwrap();
+        for cap in 1..data.len() {
+            let reader = std::io::BufReader::with_capacity(cap, data.as_bytes());
+            let (msg, _) =
+                CleartextSignedMessage::from_armor_buf(reader, DearmorOptions::default()).unwrap();
+
+            assert_eq!(
+                msg.signed_text(),
+                "From the grocery store we need:\r\n\r\n- tofu\r\n- vegetables\r\n- noodles\r\n\r\n"
+            );
+            assert_eq!(msg.signatures().len(), 1);
+        }
     }
 
     #[test]

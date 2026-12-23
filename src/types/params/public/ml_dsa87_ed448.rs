@@ -57,7 +57,7 @@ mod tests {
 
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             fn from_seed(seed: u64) -> MlDsa87Ed448PublicParams {
-                let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
 
                 let x = ed448_goldilocks::SigningKey::generate_from_rng(&mut rng);
                 let mut ml_seed = [0u8; 32];

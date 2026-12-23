@@ -105,11 +105,18 @@ impl Packet {
             Ok(res) => {
                 if drained_bytes > 0 {
                     warn!("failed to consume data: {drained_bytes} bytes too many");
-                    return Err(Error::PacketTooLarge {
-                        size: drained_bytes,
-                    });
+                    match res {
+                        // RFC 9580, section 5.2.5: a malformed signature is ignored for
+                        // validation, but must not halt processing.
+                        Packet::Signature(signature) => Ok(signature.into_unknown().into()),
+                        Packet::OnePassSignature(ops) => Ok(ops.into_unknown().into()),
+                        _ => Err(Error::PacketTooLarge {
+                            size: drained_bytes,
+                        }),
+                    }
+                } else {
+                    Ok(res)
                 }
-                Ok(res)
             }
             Err(Error::PacketParsing { source }) if source.is_incomplete() => {
                 Err(Error::PacketIncomplete { source })
@@ -123,10 +130,20 @@ impl Packet {
             }
             Err(err) => {
                 warn!("invalid packet: {:#?} {:?}", err, packet_header.tag());
+
                 Err(Error::InvalidPacketContent {
                     source: Box::new(err),
                 })
             }
         }
+        .map_err(|e| {
+            if packet_header.tag() == Tag::PublicSubkey {
+                Error::InvalidPublicSubkey {
+                    source: Box::new(e),
+                }
+            } else {
+                e
+            }
+        })
     }
 }

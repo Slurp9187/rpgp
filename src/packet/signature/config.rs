@@ -823,8 +823,7 @@ impl std::io::Write for SignatureHasher {
 
 #[cfg(test)]
 mod tests {
-    use chacha20::ChaCha8Rng;
-    use rand::SeedableRng;
+    use rand::{SeedableRng, rngs::ChaCha8Rng};
 
     use crate::{
         composed::{ArmorOptions, KeyType, SecretKeyParamsBuilder, SignedPublicKey},

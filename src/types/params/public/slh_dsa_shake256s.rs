@@ -50,7 +50,7 @@ mod tests {
 
         fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
             fn from_seed(seed: u64) -> SlhDsaShake256sPublicParams {
-                let mut rng = chacha20::ChaCha8Rng::seed_from_u64(seed);
+                let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
 
                 let key = crate::crypto::slh_dsa_shake256s::SecretKey::generate(&mut rng);
 

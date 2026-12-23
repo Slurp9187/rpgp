@@ -1,6 +1,6 @@
 [package]
 name = "pgp"
-version = "0.22.0"
+version = "0.23.1"
 authors = ["dignifiedquire <dignifiedquire@gmail.com>"]
 description = "OpenPGP implementation in Rust"
 license = "MIT OR Apache-2.0"
@@ -14,7 +14,7 @@ categories = ["cryptography", "email"]
 exclude = ["tests/tests/*"]
 
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [lib]
 bench = false
@@ -22,7 +22,7 @@ bench = false
 [dependencies]
 
 # General
-base64 = ">=0.21.7, < 0.23"
+base64 = ">=0.21.7, < 0.24"
 buffer-redux = { version = "2.0.0", default-features = false }
 bitfields = "3.0.0"
 bytes = "1.11.1"
@@ -46,6 +46,8 @@ aead = { version = "0.6", default-features = false, features = ["bytes", "rand_c
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 block-padding = "0.4.0"
 blowfish = { version = "0.10", features = ["zeroize"] }
+bp256 = { version = "0.14", default-features = false, features = ["arithmetic", "sha256"] }
+bp384 = { version = "0.14", default-features = false, features = ["arithmetic", "sha384"] }
 camellia = { version = "0.2", features = ["zeroize"] }
 cast5 = { version = "0.12", features = ["zeroize"] }
 cfb-mode = { version = "0.9", features = ["zeroize"] }
@@ -60,25 +62,25 @@ curve25519-dalek = { version = "5.1", default-features = false, features = [
 ] }
 des = { version = "0.9", features = ["zeroize"] }
 digest = "0.11"
-dsa = { version = "0.7", features = [ "hazmat" ] }
-ecdsa = { version =  "0.17", default-features = false }
+dsa = { version = "0.7", features = ["hazmat"] }
+ecdsa = { version = "0.17.1", default-features = false }
 ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast", "rand_core", "zeroize"] }
-elliptic-curve = { version = "0.14.1", default-features = false, features = ["alloc", "sec1"] }
+elliptic-curve = { version = "0.14.3", default-features = false, features = ["alloc", "sec1"] }
 hybrid-array = "0.4.13"
 idea = { version = "0.6.0", features = ["zeroize"] }
-md-5 = { version = "0.11", features = ["oid"] }
+md-5 = { version = "0.11", features = ["oid", "zeroize"] }
 num_enum = { version = ">=0.5.7, < 0.8", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
-p521 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "ecdh"] }
 k256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 rand = { version = "0.10", default-features = false }
-ripemd = { version = "0.2", features = ["oid"] }
+ripemd = { version = "0.2", features = ["oid", "zeroize"] }
 rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
-sha1 = { version = "0.11", features = ["oid"] }
-sha1-checked = { version = "0.11.0-rc.0", features = ["zeroize"] }
-sha2 = { version = "0.11", features = ["oid"] }
-sha3 = { version = "0.12", features = ["oid"] }
+sha1 = { version = "0.11", features = ["oid", "zeroize"] }
+sha1-checked = { version = "=0.11.0-rc.0", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["oid", "zeroize"] }
+sha3 = { version = "0.12", features = ["oid", "zeroize"] }
 signature = "3"
 subtle = "2.6.1"
 twofish = { version = "0.8", features = ["zeroize"] }
@@ -89,8 +91,8 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zero
 eax = { version = "0.6", default-features = false }
 ocb3 = { version = "0.2", default-features = false }
 aes-kw = { version = "0.3" }
-ed448-goldilocks = { version = "0.14.0-pre.15", default-features = false, features = ["signing"] }
-x448 = { version = "0.14.0-pre.12", default-features = false, features = ["static_secrets"] }
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
+x448 = { version = "=0.14.0-pre.12", default-features = false, features = ["static_secrets"] }
 x25519-dalek = { version = "3", default-features = false, features = [
     "precomputed-tables",
     "zeroize",
@@ -123,18 +125,16 @@ hex-literal = "1"
 pretty_assertions = "1"
 pretty_env_logger = "0.6"
 rand_xorshift = "0.5.0"
-rand = "0.10"
+rand = { version = "0.10", features = ["chacha"] }
 rayon = "1.10"
 serde = { version = "1.0.220", features = ["derive"] }
 serde_json = "1.0.157"
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3.27.0"
 proptest = { version = "1.6.0", features = ["proptest-macro"] }
-proptest-derive = "0.8.0"
-escape_string = "0.1.2"
+proptest-derive = "0.9.0"
 regex = "1.12"
 testresult = "0.4.1"
-chacha20 = { version = "0.10", features = ["rng"] }
 p256 = { version = "0.14" }
 pkcs8 = { version = "0.11", default-features = false, features = ["std", "pem"] }
 rsa = { version = "0.10", default-features = false, features = ["encoding", "hazmat"] }

@@ -2,6 +2,83 @@
 
 All notable changes to rpgp will be documented in this file.
 
+## [0.23.1](https://github.com/rpgp/rpgp/compare/v0.23.0..0.23.1) - 2026-12-23
+
+### ⛰️  Features
+
+- Zeroize in more places ([#991](https://github.com/rpgp/rpgp/issues/991)) - ([7a3dd88](https://github.com/rpgp/rpgp/commit/7a3dd88ac18a700162dab460e02a92def0fca4f5))
+
+### 🐛 Bug Fixes
+
+- Skip RSA session keys that do not match the message ([#989](https://github.com/rpgp/rpgp/issues/989)) - ([4a133e6](https://github.com/rpgp/rpgp/commit/4a133e6cb16b6c08eaa5d47178eae292e6443a31))
+- Strip leading zeros when converting an odd integer to an MPI ([#990](https://github.com/rpgp/rpgp/issues/990)) - ([1b8b037](https://github.com/rpgp/rpgp/commit/1b8b03709d41b4131483c066078c5068256b0df8))
+- Skip ignored packets without allocating memory - ([6d04687](https://github.com/rpgp/rpgp/commit/6d0468780b4e4136d0ef960e300999783862a892))
+- Generate RSA secret keys with p < q ([#984](https://github.com/rpgp/rpgp/issues/984)) - ([20e6c09](https://github.com/rpgp/rpgp/commit/20e6c0919e13fb4f8e6ddfc7495b7c23f8efc1c5))
+
+### ⚙️ Miscellaneous Tasks
+
+- Remove two empty source files ([#985](https://github.com/rpgp/rpgp/issues/985)) - ([6985e97](https://github.com/rpgp/rpgp/commit/6985e974caae842d43209da2a76cf92efd7e61de))
+
+## [0.23.0](https://github.com/rpgp/rpgp/compare/v0.22.1..0.23.0) - 2026-12-19
+
+### ⛰️  Features
+
+- [**breaking**] Forwarding decryption support for more ecdh curves - ([ff42187](https://github.com/rpgp/rpgp/commit/ff42187c12c4b9bbb3c1150e4f48177e28b00958))
+- [**breaking**] Ecdsa support for bp256 and bp384 - ([9853bd8](https://github.com/rpgp/rpgp/commit/9853bd8fd82b93247ddfc30626f738a9924343d4))
+- [**breaking**] Ecdh support for bp256 and bp384 - ([afd71b7](https://github.com/rpgp/rpgp/commit/afd71b762da300e1263e42c05abc1125db148c43))
+
+### 🐛 Bug Fixes
+
+- *(rsa)* Decrypt a ciphertext shorter than the modulus - ([4113869](https://github.com/rpgp/rpgp/commit/4113869140cae807474ce8c1be5a0618c35aeaee))
+- Skip public subkeys that fail to parse, instead of rejecting the key - ([8453afc](https://github.com/rpgp/rpgp/commit/8453afc38b4dd92069de19f9c9861bd5747ce0b5))
+- Return InvalidPublicSubkey for all public subkey parse errors, skip in composed key parser - ([9faf83d](https://github.com/rpgp/rpgp/commit/9faf83d83cf49f7327c3fc4d09a14790b8a3bc38))
+- Enforce that a v4 primary may only have v4 subkeys - ([83b7157](https://github.com/rpgp/rpgp/commit/83b715727c5f83d3f38bf244697340567183cdff))
+- Digest size and field size are in bytes - ([82f37f1](https://github.com/rpgp/rpgp/commit/82f37f12df7bd044cfaa47018efa2ead0decafb7))
+- Only parse uncompressed SEC1 points for ecdsa/ecdh public parameters - ([c85abce](https://github.com/rpgp/rpgp/commit/c85abce1c493c55fd7cd173cebf1ece86f9779b9))
+- [**breaking**] Stop the message parser from reading overlapping - ([686196f](https://github.com/rpgp/rpgp/commit/686196f17c3654205ae8f0bf56c261b13f6422f8))
+
+### 🚜 Refactor
+
+- [**breaking**] Normalize EcdhPublicParams, allow all curves for decryption with draft-wussler-openpgp-forwarding ([#978](https://github.com/rpgp/rpgp/issues/978)) - ([2438a85](https://github.com/rpgp/rpgp/commit/2438a85e928ff75807f126ccf81ba43daa035eb3))
+- DRY ecdsa - ([540d5eb](https://github.com/rpgp/rpgp/commit/540d5eb6a8557329c5546719c3b4325bc357f1f8))
+- Rename secret_key_length to field_size, in EcdsaPublicParams and ecdsa::SecretKey - ([34a58fb](https://github.com/rpgp/rpgp/commit/34a58fb8b06407330ddb007a2a413c527bd8b506))
+- More robust determination of min_hash_len for ecdsa - ([3a41029](https://github.com/rpgp/rpgp/commit/3a41029ec7ca3ca4d8d153e0c6e373f378d606c7))
+
+### 🧪 Testing
+
+- Decrypt forwarding with p384/p521 keys - ([e7eb717](https://github.com/rpgp/rpgp/commit/e7eb717f03d17e931068158347b151b4b69d9d6b))
+- Ensure forwarding requires is_forwardee_key - ([6c0bd4a](https://github.com/rpgp/rpgp/commit/6c0bd4a82eca24c92437e06ce6b03688189f0893))
+
+### ⚙️ Miscellaneous Tasks
+
+- Bump MSRV to 1.89 - ([3d9e540](https://github.com/rpgp/rpgp/commit/3d9e54063aa7e48e0bbdb2d9d11cf793c9036bfb))
+- Ignore result files - ([d18d606](https://github.com/rpgp/rpgp/commit/d18d606dcd41822120b54889f36674495941cef6))
+- Update zizmor and run it on ubuntu-slim - ([c16df09](https://github.com/rpgp/rpgp/commit/c16df09dfa1648cbc985eaa76b6107c27ac1ad2a))
+- Do not install sccache for rustfmt - ([eb05aad](https://github.com/rpgp/rpgp/commit/eb05aadd5744d8e633cdffa7c34293e7fb99a147))
+
+### Dsa
+
+- Use `from_components_unchecked` API to support older keys - ([68c8553](https://github.com/rpgp/rpgp/commit/68c85534e81420c3f5e29fa6667cf2c2239785f1))
+
+## [0.22.1](https://github.com/rpgp/rpgp/compare/v0.22.0..0.22.1) - 2026-12-11
+
+### 🐛 Bug Fixes
+
+- Ensure Ed25519 verifies signatures strictly - ([665cb29](https://github.com/rpgp/rpgp/commit/665cb291fe4cd1455a4e8148ff75dfec66ca86d0))
+- Strengthen DSA key requirements ([#960](https://github.com/rpgp/rpgp/issues/960)) - ([e193510](https://github.com/rpgp/rpgp/commit/e19351088c76e35f95940fbbf5a3770bd5095d57))
+- Bound armor header and footer parsing - ([b6567de](https://github.com/rpgp/rpgp/commit/b6567de343786dcf1b32b5ffa305497322a38b77))
+- Armor: handle header split across read boundaries - ([d76cf8e](https://github.com/rpgp/rpgp/commit/d76cf8eee2e63f3dd7cf5effe966728fe0a4e62e))
+- Accept armor headers only at the start of a line - ([ff6a2b6](https://github.com/rpgp/rpgp/commit/ff6a2b6611c6de8367efb47c63c07beb0798d729))
+
+### 🧪 Testing
+
+- Run slow tests in release mode - ([937defa](https://github.com/rpgp/rpgp/commit/937defa5ea1de0516749e9f54943029ff5288981))
+
+### ⚙️ Miscellaneous Tasks
+
+- Bump serde-json - ([66854fc](https://github.com/rpgp/rpgp/commit/66854fc5447514a176680ece90e10398f1d60faf))
+- Drop yanked serde deps - ([87b862c](https://github.com/rpgp/rpgp/commit/87b862cfec13fa9c0e00a252bdfd56edce6bc1f1))
+
 ## [0.22.0](https://github.com/rpgp/rpgp/compare/v0.21.1..0.22.0) - 2026-12-07
 
 ### ⛰️  Features

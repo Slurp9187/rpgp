@@ -26,8 +26,9 @@ use crate::{
     parsing_reader::BufReadParsing,
     ser::Serialize,
     types::{
-        EcdhPublicParams, EddsaLegacyPublicParams, EncryptedSecretParams, EskType, KeyDetails,
-        KeyVersion, Mpi, PkeskBytes, PublicParams, S2kParams, StringToKey, Tag,
+        EddsaLegacyPublicParams, EncryptedSecretParams, EskType, KeyDetails, KeyVersion,
+        PkeskBytes, PublicParams, S2kParams, SecretMpi, StringToKey, Tag,
+        ecdh::EcdhPublicParamsCurve,
     },
     util::TeeWriter,
 };
@@ -106,40 +107,40 @@ impl PlainSecretParams {
                 | PublicKeyAlgorithm::RSASign,
                 PublicParams::RSA(pub_params),
             ) => {
-                let d = Mpi::try_from_reader(&mut i)?;
-                let p = Mpi::try_from_reader(&mut i)?;
-                let q = Mpi::try_from_reader(&mut i)?;
-                let u = Mpi::try_from_reader(&mut i)?;
+                let d = SecretMpi::try_from_reader(&mut i)?;
+                let p = SecretMpi::try_from_reader(&mut i)?;
+                let q = SecretMpi::try_from_reader(&mut i)?;
+                let u = SecretMpi::try_from_reader(&mut i)?;
 
                 let key = crate::crypto::rsa::SecretKey::try_from_mpi(pub_params, d, p, q, u)?;
                 Self::RSA(key)
             }
             (PublicKeyAlgorithm::DSA, PublicParams::DSA(pub_params)) => {
-                let secret = Mpi::try_from_reader(i)?;
+                let secret = SecretMpi::try_from_reader(i)?;
 
                 let key = crate::crypto::dsa::SecretKey::try_from_mpi(pub_params, secret)?;
                 Self::DSA(key)
             }
             (PublicKeyAlgorithm::Elgamal, PublicParams::Elgamal(pub_params)) => {
-                let x = Mpi::try_from_reader(i)?;
+                let x = SecretMpi::try_from_reader(i)?;
                 ensure!(!pub_params.is_encrypt_only(), "inconsistent key state");
                 let key = crate::crypto::elgamal::SecretKey::try_from_mpi(pub_params.clone(), x);
                 Self::Elgamal(key)
             }
             (PublicKeyAlgorithm::ElgamalEncrypt, PublicParams::Elgamal(pub_params)) => {
-                let x = Mpi::try_from_reader(i)?;
+                let x = SecretMpi::try_from_reader(i)?;
                 ensure!(pub_params.is_encrypt_only(), "inconsistent key state");
                 let key = crate::crypto::elgamal::SecretKey::try_from_mpi(pub_params.clone(), x);
                 Self::Elgamal(key)
             }
             (PublicKeyAlgorithm::ECDH, PublicParams::ECDH(pub_params)) => {
-                let secret = Mpi::try_from_reader(i)?;
+                let secret = SecretMpi::try_from_reader(i)?;
 
                 let key = crate::crypto::ecdh::SecretKey::try_from_mpi(pub_params, secret)?;
                 Self::ECDH(key)
             }
             (PublicKeyAlgorithm::ECDSA, PublicParams::ECDSA(pub_params)) => {
-                let secret = Mpi::try_from_reader(i)?;
+                let secret = SecretMpi::try_from_reader(i)?;
 
                 let key = crate::crypto::ecdsa::SecretKey::try_from_mpi(pub_params, secret)?;
                 Self::ECDSA(key)
@@ -148,7 +149,7 @@ impl PlainSecretParams {
                 PublicKeyAlgorithm::EdDSALegacy,
                 PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed25519 { .. }),
             ) => {
-                let secret = Mpi::try_from_reader(i)?;
+                let secret = SecretMpi::try_from_reader(i)?;
 
                 const SIZE: usize = ECCCurve::Ed25519Legacy.secret_key_length();
                 let secret = pad_key::<SIZE>(secret.as_ref())?;
@@ -162,9 +163,10 @@ impl PlainSecretParams {
                 PublicKeyAlgorithm::EdDSALegacy,
                 PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Unsupported { curve, .. }),
             ) => {
-                let secret = Mpi::try_from_reader(i)?;
+                let secret = SecretMpi::try_from_reader(i)?;
 
-                let opaque = Bytes::from(secret.to_bytes()?).into();
+                let bytes = Zeroizing::new(secret.to_bytes()?);
+                let opaque = BytesMut::from(&bytes[..]);
                 Self::EdDSALegacy(crate::crypto::eddsa_legacy::SecretKey::Unsupported {
                     curve: curve.clone(),
                     opaque,
@@ -219,7 +221,7 @@ impl PlainSecretParams {
                     data: pub_params, ..
                 },
             ) => {
-                let data = Zeroizing::new(i.rest()?.to_vec());
+                let data = i.rest_zeroizing()?;
                 Self::Unknown {
                     alg,
                     data,
@@ -353,13 +355,15 @@ impl PlainSecretParams {
                         unimplemented_err!("Encryption for V2/V3 keys is not available")
                     }
                     KeyVersion::V4 | KeyVersion::V6 => {
+                        let checksum = self.checksum_sha1()?;
                         // Room for the checksum up front: growing would leave a plaintext copy
                         // behind. Wiped if anything fails before it is encrypted.
-                        let mut data =
-                            Zeroizing::new(Vec::with_capacity(self.write_len_raw() + 20));
+                        let mut data = Zeroizing::new(Vec::with_capacity(
+                            self.write_len_raw() + checksum.len(),
+                        ));
                         self.to_writer_raw(&mut *data).expect("preallocated vector");
 
-                        data.extend_from_slice(&self.checksum_sha1()?[..]);
+                        data.extend_from_slice(&checksum);
                         sym_alg.encrypt_with_iv_regular(key.as_ref(), iv, &mut data)?;
 
                         std::mem::take(&mut *data)
@@ -450,20 +454,16 @@ impl PlainSecretParams {
                     bail!("inconsistent key state");
                 };
 
-                let (hash, alg_sym) = match params {
-                    EcdhPublicParams::Curve25519Legacy { hash, alg_sym, .. } => (hash, alg_sym),
-                    EcdhPublicParams::P256 { hash, alg_sym, .. } => (hash, alg_sym),
-                    EcdhPublicParams::P384 { hash, alg_sym, .. } => (hash, alg_sym),
-                    EcdhPublicParams::P521 { hash, alg_sym, .. } => (hash, alg_sym),
-                    EcdhPublicParams::Brainpool256 { .. }
-                    | EcdhPublicParams::Brainpool384 { .. }
-                    | EcdhPublicParams::Brainpool512 { .. } => {
-                        unsupported_err!("brainpool is not supported");
-                    }
-                    EcdhPublicParams::Unsupported { curve, .. } => {
-                        unsupported_err!("curve {} is not supported", curve);
-                    }
-                };
+                if matches!(
+                    &params.curve_params,
+                    EcdhPublicParamsCurve::Brainpool512 { .. }
+                ) {
+                    unsupported_err!("Brainpool512 is not supported");
+                }
+
+                if let EcdhPublicParamsCurve::Unsupported { curve, .. } = &params.curve_params {
+                    unsupported_err!("curve {} is not supported", curve);
+                }
 
                 let recipient_fp = recipient.fingerprint();
 
@@ -472,26 +472,22 @@ impl PlainSecretParams {
                 let mut fingerprint = recipient_fp.as_bytes(); // normally: the recipient fp
 
                 #[cfg(feature = "draft-wussler-openpgp-forwarding")]
-                if let EcdhPublicParams::Curve25519Legacy {
-                    ecdh_kdf_type:
-                        crate::types::EcdhKdfType::Replaced {
-                            replacement_fingerprint,
-                        },
-                    ..
-                } = params
+                if let crate::types::EcdhKdfType::Replaced {
+                    replacement_fingerprint,
+                } = &params.ecdh_kdf_type
                 {
                     // A replacement fingerprint is set in the key, we use it in the KDF.
                     // See <https://datatracker.ietf.org/doc/html/draft-wussler-openpgp-forwarding#name-decrypting-forwarded-messag>
                     fingerprint = &replacement_fingerprint[..];
-                };
+                }
 
                 priv_key.decrypt(ecdh::EncryptionFields {
                     public_point: &public_point.to_owned(),
                     encrypted_session_key,
                     fingerprint,
-                    curve: params.curve(),
-                    hash: *hash,
-                    alg_sym: *alg_sym,
+                    curve: params.curve_params.curve(),
+                    hash: params.hash,
+                    alg_sym: params.alg_sym,
                 })?
             }
 
@@ -654,7 +650,14 @@ impl PlainSecretParams {
 
                 debug!("sym_alg: {sym_alg:?}");
 
+                // An unknown algorithm has a key size of zero, which an empty session key would
+                // match.
                 let key_size = sym_alg.key_size();
+                ensure!(
+                    key_size > 0,
+                    "unsupported session key algorithm {:?}",
+                    sym_alg
+                );
                 ensure_eq!(
                     decrypted_key.len(),
                     key_size + 3,
@@ -680,6 +683,12 @@ impl PlainSecretParams {
                         decrypted_key.len()
                     );
                 };
+                // A version 2 SEIPD packet uses a cipher with a key of 128, 192 or 256 bits.
+                ensure!(
+                    matches!(key.len(), 16 | 24 | 32),
+                    "unexpected session key length ({}) for V6 ESK",
+                    key.len()
+                );
                 let key: RawSessionKey = key.into();
 
                 checksum::simple(*checksum, key.as_ref())?;
@@ -880,7 +889,7 @@ pub(crate) fn s2k_usage_aead(
     Ok((okm, ad))
 }
 
-/// RFC 9980 §4.3.1: in a v3 PKESK for an ML-KEM composite the symmetric algorithm MUST be
+/// RFC 9980 sec. 4.3.1: in a v3 PKESK for an ML-KEM composite the symmetric algorithm MUST be
 /// AES-128, AES-192 or AES-256, and the receiver MUST check that the unwrapped key's length
 /// matches it and abort if not.
 #[cfg(feature = "pqc")]
